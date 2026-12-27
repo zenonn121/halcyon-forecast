@@ -4,6 +4,7 @@ import { sanitizeOrderRequest } from "../src/predictedClient.js";
 import {
   ladderBuyPrices,
   parseSizeRejectMaxQty,
+  shouldCancelRestingBuy,
   shouldRequote,
   sizeBuyQty,
   submitCancel,
@@ -107,15 +108,40 @@ describe("requote rules", () => {
     );
   });
 
-  it("cancels when more than 2 ticks behind best bid", () => {
+  it("does not cancel merely because the symbol is absent from this tick's target list", () => {
     assert.equal(
-      shouldRequote({
-        order: { ...order, limit_price: "0.936" },
-        meta: undefined,
-        bestBid: 0.94,
-        tick: 0.001,
-        stillTargeted: true,
-        makerPrice: 0.941,
+      shouldCancelRestingBuy({
+        order,
+        invalidCandidateTicks: 1,
+        behindTicks: 0,
+        exposure: 5_000,
+        cap: 12_000,
+        haltOrExit: false,
+      }),
+      false,
+    );
+  });
+
+  it("cancels after 3 invalid-candidate ticks or 2 behind-bid ticks", () => {
+    assert.equal(
+      shouldCancelRestingBuy({
+        order,
+        invalidCandidateTicks: 3,
+        behindTicks: 0,
+        exposure: 5_000,
+        cap: 12_000,
+        haltOrExit: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCancelRestingBuy({
+        order,
+        invalidCandidateTicks: 0,
+        behindTicks: 2,
+        exposure: 5_000,
+        cap: 12_000,
+        haltOrExit: false,
       }),
       true,
     );

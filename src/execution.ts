@@ -1,18 +1,20 @@
 import { execFileSync } from "node:child_process";
 import {
   COMMIT8_PATTERN,
+  EXPOSURE_OVER_CAP_FRAC,
   HARD_ORDER_EQUITY_FRAC,
+  INVALID_CANDIDATE_TICKS,
   MAX_OPEN_ORDERS,
   MIN_QTY_DEFAULT,
   ORDER_BID_DEPTH_FRAC,
   QTY_INCREMENT_DEFAULT,
-  REQUOTE_TICKS_BEHIND,
+  REQUOTE_BEHIND_TICKS,
   TAKE_PROFIT_HIT_BID,
   VENUE_ORDER_EQUITY_CAP,
   isBindClientOrderId,
 } from "./config.js";
 import { HttpError } from "./http.js";
-import { cancelOrder, placeOrder } from "./predictedClient.js";
+import { liveVenue, type Venue } from "./venue.js";
 import {
   clampPrice,
   decimalPlaces,
@@ -158,6 +160,32 @@ export function isProtectiveStopOrder(order: {
   return order.side === "sell" && order.type === "stop";
 }
 
+export function ticksBehindBestBid(
+  limit: number,
+  bestBid: number | null,
+  tick: number,
+): number {
+  if (bestBid === null || !(tick > 0)) return 0;
+  return (bestBid - limit) / tick;
+}
+
+export function shouldCancelRestingBuy(args: {
+  order: VenueOrder;
+  invalidCandidateTicks: number;
+  behindTicks: number;
+  exposure: number;
+  cap: number;
+  haltOrExit: boolean;
+}): boolean {
+  if (isBindClientOrderId(args.order.client_order_id)) return false;
+  if (args.order.side !== "buy") return false;
+  if (args.haltOrExit) return true;
+  if (args.invalidCandidateTicks >= INVALID_CANDIDATE_TICKS) return true;
+  if (args.behindTicks >= REQUOTE_BEHIND_TICKS) return true;
+  if (args.cap > 0 && args.exposure > args.cap * (1 + EXPOSURE_OVER_CAP_FRAC) + 1e-9) return true;
+  return false;
+}
+
 export function shouldRequote(args: {
   order: VenueOrder;
   meta: RestingMeta | undefined;
@@ -167,17 +195,16 @@ export function shouldRequote(args: {
   makerPrice: number | null;
 }): boolean {
   if (isBindClientOrderId(args.order.client_order_id)) return false;
-  if (!args.stillTargeted) return true;
   const limit = Number(args.order.limit_price ?? args.meta?.limitPrice ?? 0);
-  if (args.order.side !== "buy" || args.bestBid === null) return false;
-  if (limit + 1e-12 < args.bestBid - REQUOTE_TICKS_BEHIND * args.tick) {
-    return true;
-  }
-  const bandTop = args.makerPrice ?? args.bestBid;
-  if (limit > bandTop + 1e-12) {
-    return true;
-  }
-  return false;
+  const behind = ticksBehindBestBid(limit, args.bestBid, args.tick) > 3;
+  return shouldCancelRestingBuy({
+    order: args.order,
+    invalidCandidateTicks: args.stillTargeted ? 0 : 3,
+    behindTicks: behind ? 2 : 0,
+    exposure: 0,
+    cap: 1,
+    haltOrExit: false,
+  });
 }
 
 export function samePrice(a: number, b: number, tick: number): boolean {
@@ -213,6 +240,7 @@ export function parseSizeRejectMaxQty(error: unknown): number | null {
 export async function submitOrder(
   order: OrderRequest,
   dryRun: boolean,
+  venue: Venue = liveVenue,
 ): Promise<VenueOrder | null> {
   if (order.asset_class !== "prediction") {
     throw new Error("refusing non-prediction order");
@@ -224,12 +252,13 @@ export async function submitOrder(
     console.log(`[dry-run] place ${JSON.stringify(order)}`);
     return null;
   }
-  return placeOrder(order);
+  return venue.placeOrder(order);
 }
 
 export async function submitCancel(
   order: { id: string; client_order_id?: string },
   dryRun: boolean,
+  venue: Venue = liveVenue,
 ): Promise<boolean> {
   if (isBindClientOrderId(order.client_order_id)) {
     console.log(`skip cancel of bind order ${order.id}`);
@@ -240,7 +269,7 @@ export async function submitCancel(
     return true;
   }
   try {
-    await cancelOrder(order.id);
+    await venue.cancelOrder(order.id);
     return true;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);

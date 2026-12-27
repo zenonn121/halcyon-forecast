@@ -295,6 +295,53 @@ export function buildCandidates(args: {
   return out;
 }
 
+export function selectStickyCandidates(
+  candidates: Candidate[],
+  previous: Record<string, number>,
+  replaceRatio = 1.3,
+): Candidate[] {
+  const bySymbol = new Map(candidates.map((c) => [c.instrument.symbol, c]));
+  const kept: Candidate[] = [];
+  const keptSymbols = new Set<string>();
+  for (const symbol of Object.keys(previous)) {
+    const candidate = bySymbol.get(symbol);
+    if (!candidate) continue;
+    kept.push(candidate);
+    keptSymbols.add(symbol);
+  }
+  kept.sort((a, b) => b.score - a.score);
+
+  const challengers = candidates
+    .filter((c) => !keptSymbols.has(c.instrument.symbol))
+    .sort((a, b) => b.score - a.score);
+
+  for (const challenger of challengers) {
+    const weakestIdx = kept.reduce(
+      (best, item, idx, arr) => (item.score < (arr[best]?.score ?? Infinity) ? idx : best),
+      0,
+    );
+    const weakest = kept[weakestIdx];
+    if (
+      weakest &&
+      previous[weakest.instrument.symbol] !== undefined &&
+      challenger.score + 1e-12 >= weakest.score * replaceRatio
+    ) {
+      keptSymbols.delete(weakest.instrument.symbol);
+      kept[weakestIdx] = challenger;
+      keptSymbols.add(challenger.instrument.symbol);
+    } else {
+      kept.push(challenger);
+      keptSymbols.add(challenger.instrument.symbol);
+    }
+  }
+
+  const previousKept = kept.filter((c) => previous[c.instrument.symbol] !== undefined);
+  const newcomers = kept.filter((c) => previous[c.instrument.symbol] === undefined);
+  previousKept.sort((a, b) => b.score - a.score);
+  newcomers.sort((a, b) => b.score - a.score);
+  return [...previousKept, ...newcomers];
+}
+
 export function allocateCapital(args: {
   candidates: Candidate[];
   equity: number;

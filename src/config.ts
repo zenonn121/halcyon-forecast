@@ -52,11 +52,16 @@ export const P_MAKER_MAX = 0.9985;
 export const SECONDARY_MIN_P = 0.9;
 export const SECONDARY_MAX_DAYS_AFTER = 14;
 
-export const REQUOTE_TICKS_BEHIND = 2;
-export const TAKER_FALLBACK_REST_MS = 20 * 60 * 1000;
+export const REQUOTE_TICKS_BEHIND = 3;
+export const REQUOTE_BEHIND_TICKS = 2;
+export const INVALID_CANDIDATE_TICKS = 3;
+export const EXPOSURE_OVER_CAP_FRAC = 0.1;
+export const STICKY_REPLACE_RATIO = 1.3;
+export const TAKER_FALLBACK_REST_MS = 10 * 60 * 1000;
 export const TAKER_FALLBACK_SPREAD = 0.01;
 export const TAKER_FALLBACK_NET_YIELD = 0.015;
 export const TAKER_FALLBACK_HALF_TARGET = 0.5;
+export const TAKER_FALLBACK_EQUITY_FRAC = 0.05;
 
 export const STOP_FROM_ENTRY = 0.045;
 export const STOP_FROM_PEAK = 0.055;

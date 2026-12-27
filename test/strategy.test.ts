@@ -13,6 +13,7 @@ import {
   protectiveStopLevel,
   scoreCandidate,
   shouldReplaceProtectiveStop,
+  selectStickyCandidates,
   skipInstrument,
 } from "../src/strategy.js";
 import type {
@@ -361,7 +362,7 @@ describe("allocation caps", () => {
     assert.ok(deployed <= 80_000 + 1e-6);
   });
 
-  it("counts resting exposure already present in heldNotional", () => {
+  it("sizes targets from held positions, not from a transient resting-buy snapshot", () => {
     const targets = allocateCapital({
       candidates: [
         candidate({
@@ -379,6 +380,36 @@ describe("allocation caps", () => {
     });
     assert.equal(targets.length, 1);
     assert.ok((targets[0]?.targetNotional ?? 0) <= 12_000 + 1e-6);
+  });
+});
+
+describe("sticky targets", () => {
+  it("keeps a previous target unless a replacement scores at least 30% higher", () => {
+    const prev = candidate({
+      instrument: instrument("OLD_YES.POLYMARKET"),
+      score: 1,
+      clusterId: "old",
+      pMaker: 0.94,
+      bidDepthNotional: 5000,
+    });
+    const mild = candidate({
+      instrument: instrument("NEW_YES.POLYMARKET"),
+      score: 1.2,
+      clusterId: "new",
+      pMaker: 0.94,
+      bidDepthNotional: 5000,
+    });
+    const strong = candidate({
+      instrument: instrument("HOT_YES.POLYMARKET"),
+      score: 1.3,
+      clusterId: "hot",
+      pMaker: 0.94,
+      bidDepthNotional: 5000,
+    });
+    const kept = selectStickyCandidates([prev, mild], { OLD_YES: 1, OLD_YES_POLYMARKET: 1, "OLD_YES.POLYMARKET": 1 });
+    assert.equal(kept[0]?.instrument.symbol, "OLD_YES.POLYMARKET");
+    const replaced = selectStickyCandidates([prev, strong], { "OLD_YES.POLYMARKET": 1 });
+    assert.equal(replaced.some((c) => c.instrument.symbol === "HOT_YES.POLYMARKET"), true);
   });
 });
 
