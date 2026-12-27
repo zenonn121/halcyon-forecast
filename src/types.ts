@@ -179,6 +179,9 @@ export interface BotState {
   restStartedAt: Record<string, string>;
   protectiveStops: Record<string, ProtectiveStopTrack>;
   stopOrdersUnsupported: boolean;
+  targeted: Record<string, number>;
+  invalidCandidateTicks: Record<string, number>;
+  behindTicks: Record<string, number>;
 }
 
 export interface Candidate {

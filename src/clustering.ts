@@ -37,6 +37,13 @@ export function topicKeys(text: string): string[] {
   }
   if (/\b(btc|bitcoin)\b/i.test(text)) keys.push("topic:btc");
   if (/\b(eth|ethereum)\b/i.test(text)) keys.push("topic:eth");
+  if (
+    /\bbest ai model\b/i.test(text) ||
+    (/\bai model\b/i.test(text) &&
+      /\b(openai|google|anthropic|xai|x\.ai|grok|gemini|claude|deepseek|meta)\b/i.test(text))
+  ) {
+    keys.push("topic:best-ai-model");
+  }
   return keys;
 }
 

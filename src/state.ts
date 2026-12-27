@@ -19,6 +19,9 @@ export function emptyState(commit8: string, utcDay: string, equity: number): Bot
     restStartedAt: {},
     protectiveStops: {},
     stopOrdersUnsupported: false,
+    targeted: {},
+    invalidCandidateTicks: {},
+    behindTicks: {},
   };
 }
 
@@ -50,6 +53,9 @@ export function loadState(path = STATE_PATH): BotState | null {
       restStartedAt: parsed.restStartedAt ?? {},
       protectiveStops: parsed.protectiveStops ?? {},
       stopOrdersUnsupported: Boolean(parsed.stopOrdersUnsupported),
+      targeted: parsed.targeted ?? {},
+      invalidCandidateTicks: parsed.invalidCandidateTicks ?? {},
+      behindTicks: parsed.behindTicks ?? {},
     };
   } catch {
     return null;

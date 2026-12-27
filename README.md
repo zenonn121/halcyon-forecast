@@ -41,13 +41,16 @@ Scoring is annualized MPPM with γ = 10, so the left tail dominates. The book is
 - Every order is tagged `mf1.<commit8>.<seq>`. `seq` is persisted in `STATE_PATH` (default `./state.json`) so restarts never collide.
 - Single opening order ≤ 10% of equity (venue hard cap 25%) and ≤ 25% of 2-cent bid depth. Quantity floors at `min_qty` (5) and rounds down to `qty_increment`. A venue size rejection stores a smaller cap for that symbol and retries.
 - Single contract ≤ 12% of equity (8% if `0.82 ≤ p < 0.90`). The single highest-ranked liquid in-window contract may go to 25% when its 2-cent bid depth is at least $20,000. Correlation cluster ≤ 30%. Target about 80% deployed and keep at least 15% cash.
-- Held positions plus resting buy orders count as exposure.
+- Target allocations are computed from held positions. Resting buys are subtracted only when deciding how much more to order.
+- Held positions plus resting buy orders still count toward caps when checking over-exposure.
 - At most 80 open orders (venue cap 200). Multiple laddered buys per symbol are allowed.
 - Skip `close_only`, `tradable: false`, non-open resolution, 2-cent bid depth < $1,000, or spread > 0.04. Ask depth is ignored for entry filtering.
 - Immediate exit on proposed/disputed/`close_only`, a 4.5¢ drop from entry, or a 5.5¢ drop from peak. After a stop-out, that symbol is not re-entered for the rest of the UTC day.
 - For each held position worth at least $500, keep one resting GTC `stop` sell (`position_effect: close`) at the higher of `avgEntry - 0.045` and `peak - 0.055`. Replace it only when qty changes by more than 10% or the level moves by at least 1¢. Protective stops do not count as resting buys or block entries, and they are cancelled before any other exit on that symbol. If the venue rejects stop orders, the bot logs once and continues.
 - UTC-day equity drop of 2.5% halts new entries and tightens stops to 3.0¢.
-- Resting entries are not cancelled just because they are old. Requote only if more than 2 ticks behind `bestBid`, the symbol is no longer a candidate, or the price is above the current bid band. Never cancel and repost at the same price. Never cancel the bind order (`client_order_id` starting with `mf1:`).
+- Resting buys are not cancelled just because a symbol is absent from this tick's new-order list. Cancel only if the symbol is not a valid candidate for 3 consecutive ticks, the order is more than 3 ticks behind `bestBid` for at least 2 ticks, held+resting exposure exceeds the cap by more than 10%, or a risk halt/exit is active. Never cancel the bind order (`client_order_id` starting with `mf1:`).
+- Previously targeted symbols stay unless a replacement scores at least 30% higher.
+- If a targeted symbol has built less than half its target after 10 minutes, spread ≤ 0.01, and net yield after taker fee ≥ 1.5%, cancel that symbol's resting buys and cross with a marketable limit of up to 5% of equity.
 
 ## Setup
 

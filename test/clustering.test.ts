@@ -86,6 +86,35 @@ describe("correlation clustering", () => {
     assert.ok(topicKeys("Ethereum upgrade").includes("topic:eth"));
   });
 
+  it("clusters best AI model markets together", () => {
+    const clusters = clusterContracts([
+      {
+        symbol: "WILL_OPENAI_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET",
+        eventId: "evt_openai",
+        question: "Will OpenAI have the best AI model at the end of December 2026?",
+      },
+      {
+        symbol: "WILL_GOOGLE_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET",
+        eventId: "evt_google",
+        question: "Will Google have the best AI model at the end of December 2026?",
+      },
+      {
+        symbol: "WILL_ANTHROPIC_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET",
+        eventId: "evt_anthropic",
+        question: "Will Anthropic have the best AI model at the end of December 2026?",
+      },
+      {
+        symbol: "WILL_XAI_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET",
+        eventId: "evt_xai",
+        question: "Will xAI have the best AI model at the end of December 2026?",
+      },
+    ]);
+    const openai = clusters.get("WILL_OPENAI_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET");
+    assert.equal(openai, clusters.get("WILL_GOOGLE_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET"));
+    assert.equal(openai, clusters.get("WILL_ANTHROPIC_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET"));
+    assert.equal(openai, clusters.get("WILL_XAI_HAVE_THE_BEST_AI_MODEL_YES.POLYMARKET"));
+  });
+
   it("sums cluster exposure", () => {
     const ids = new Map([
       ["A", "c1"],
