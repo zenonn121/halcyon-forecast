@@ -6,13 +6,15 @@ import {
   STATE_PATH,
   ENTRY_COOLDOWN_MS,
   ENTRY_MIN_REMAINING_USD,
-  ENTRY_ORDER_EQUITY_FRAC,
+  DAILY_FEE_GUARD_USD,
   EXPOSURE_OVER_CAP_FRAC,
   INVALID_CANDIDATE_TICKS,
   REQUOTE_BEHIND_TICKS,
   REQUOTE_TICKS_BEHIND,
   STICKY_REPLACE_RATIO,
   STOP_REPLACE_COOLDOWN_MS,
+  TAKE_PROFIT_REPLACE_MS,
+  TAKE_PROFIT_REPLACE_TICKS,
   isBindClientOrderId,
   parseArgs,
   predictedApiKey,
@@ -44,19 +46,20 @@ import {
   rememberResting,
   rollUtcDay,
   saveState,
+  syncDailyFeeBaseline,
+  todayFees,
   upsertPositionTrack,
   utcDayStamp,
 } from "./state.js";
 import {
-  aggressiveBuyLimit,
   allocateCapital,
-  askDepthQtyUpTo,
   buildCandidates,
-  canTakeAtLimit,
   clampPrice,
   contractCapFrac,
   detectPairLocks,
   evaluateExit,
+  makerEntryNotionalCap,
+  makerEntryPrice,
   orderNotionalCap,
   pairKey,
   protectiveStopLevel,
@@ -241,6 +244,23 @@ function liveOrders(orders: VenueOrder[], cancelledIds: Set<string>): VenueOrder
   return orders.filter((order) => !cancelledIds.has(order.id));
 }
 
+function remainingOrderQty(order: VenueOrder): number {
+  return Math.max(0, num(order.qty) - num(order.filled_qty));
+}
+
+function isRestingTakeProfitSell(order: VenueOrder, state: BotState): boolean {
+  if (order.side !== "sell" || order.type !== "limit") return false;
+  if (isProtectiveStopOrder(order)) return false;
+  const meta = state.resting[order.id];
+  if (meta) return meta.intent === "take_profit";
+  return true;
+}
+
+function takeProfitRestedMs(order: VenueOrder, state: BotState, nowMs: number): number {
+  const placed = Date.parse(state.resting[order.id]?.placedAt ?? order.accepted_at ?? "");
+  return Number.isFinite(placed) ? Math.max(0, nowMs - placed) : 0;
+}
+
 async function placeBuyWithRetry(args: {
   state: BotState;
   symbol: string;
@@ -310,7 +330,17 @@ export async function runTick(
   const account = await venue.getAccount();
   const equity = num(account.equity);
   const cash = num(account.cash);
+  const feesTotal = num(account.fees_total);
   rollUtcDay(state, equity, now);
+  syncDailyFeeBaseline(state, feesTotal);
+  const feesToday = todayFees(state, feesTotal);
+  const pairLocksBlocked = feesToday > DAILY_FEE_GUARD_USD;
+  if (pairLocksBlocked && !state.feeGuardLogged) {
+    log(
+      `daily fee guard: today's fees ${feesToday.toFixed(2)} exceed $${DAILY_FEE_GUARD_USD}; skipping pair-lock entries`,
+    );
+    state.feeGuardLogged = true;
+  }
   if (shouldHaltNewEntries(state.dayStartEquity, equity)) {
     state.dayHalted = true;
   }
@@ -393,9 +423,6 @@ export async function runTick(
       await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}:stop`);
       delete state.protectiveStops[position.symbol];
     }
-    for (const order of symbolOrders.filter((o) => !isProtectiveStopOrder(o))) {
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
-    }
 
     const mins = instrumentMins(instrument);
     const sellQty = roundDownToIncrement(qty, mins.qtyIncrement) || qty;
@@ -405,6 +432,59 @@ export async function runTick(
     } else {
       price = exitLimitPrice(signal.bestBid, mins.tick);
     }
+
+    if (signal.reason === "take_profit") {
+      for (const order of symbolOrders.filter(
+        (o) => !isProtectiveStopOrder(o) && !isRestingTakeProfitSell(o, state),
+      )) {
+        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
+      }
+      const restingTakeProfits = symbolOrders.filter(
+        (o) => isRestingTakeProfitSell(o, state) && !cancelledIds.has(o.id),
+      );
+      const matching = restingTakeProfits.find(
+        (o) => Math.abs(remainingOrderQty(o) - sellQty) <= mins.qtyIncrement + 1e-9,
+      );
+      if (matching && price !== null) {
+        const restingPx = num(matching.limit_price);
+        const ticksAway = mins.tick > 0 ? Math.abs(restingPx - price) / mins.tick : 0;
+        const restedMs = takeProfitRestedMs(matching, state, nowMs);
+        const replaceForPrice =
+          ticksAway > TAKE_PROFIT_REPLACE_TICKS + 1e-12 && restedMs >= TAKE_PROFIT_REPLACE_MS;
+        if (!replaceForPrice) {
+          for (const extra of restingTakeProfits.filter((o) => o.id !== matching.id)) {
+            await cancelOrderAndForget(state, extra, dryRun, cancelledIds, venue, "take_profit_duplicate");
+          }
+          if (!state.resting[matching.id]) {
+            rememberResting(state, {
+              orderId: matching.id,
+              clientOrderId: matching.client_order_id,
+              symbol: position.symbol,
+              limitPrice: restingPx,
+              placedAt: matching.accepted_at || now.toISOString(),
+              requoteCycles: 0,
+              intent: "take_profit",
+            });
+          }
+          continue;
+        }
+      }
+      for (const order of restingTakeProfits) {
+        await cancelOrderAndForget(
+          state,
+          order,
+          dryRun,
+          cancelledIds,
+          venue,
+          matching ? "take_profit_replace" : "take_profit_qty",
+        );
+      }
+    } else {
+      for (const order of symbolOrders.filter((o) => !isProtectiveStopOrder(o))) {
+        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
+      }
+    }
+
     if (price === null || sellQty <= 0) {
       log(`exit ${position.symbol} skipped: no usable bid`);
       continue;
@@ -432,6 +512,13 @@ export async function runTick(
         intent: signal.reason === "take_profit" ? "take_profit" : "exit",
       });
     }
+  }
+
+  for (const order of openOrders) {
+    if (cancelledIds.has(order.id)) continue;
+    if (!isRestingTakeProfitSell(order, state)) continue;
+    if (exiting.has(order.symbol)) continue;
+    await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, "take_profit_cleared");
   }
 
   let working = dryRun ? liveOrders(openOrders, cancelledIds) : await venue.listOpenOrders();
@@ -548,7 +635,7 @@ export async function runTick(
   const cashReserve = equity * CASH_BUFFER_MIN;
   let cashLeft = Math.max(0, cash - cashReserve);
 
-  if (!state.dayHalted && slots >= 2) {
+  if (!state.dayHalted && !pairLocksBlocked && slots >= 2) {
     const byBase = new Map<string, { yes?: Instrument; no?: Instrument }>();
     for (const inst of openInstruments) {
       const key = pairKey(inst.symbol);
@@ -637,36 +724,22 @@ export async function runTick(
       if (Number.isFinite(lastBuy) && nowMs - lastBuy < ENTRY_COOLDOWN_MS) continue;
 
       const mins = instrumentMins(candidate.instrument);
-      const takeLimit = aggressiveBuyLimit(candidate.bestAsk, mins.tick);
-      const makerPrice = clampPrice(candidate.bestBid, mins.tick);
-      let price: number | null = null;
-      let take = false;
-      if (takeLimit !== null && canTakeAtLimit(takeLimit)) {
-        const depthQty = askDepthQtyUpTo(candidate.book, takeLimit);
-        if (depthQty >= mins.minQty) {
-          price = takeLimit;
-          take = true;
-        }
-      }
-      if (price === null) price = makerPrice;
-      if (price === null) continue;
+      const price = makerEntryPrice(candidate.bestBid, candidate.bestAsk, mins.tick);
+      if (price === null || !(price < candidate.bestAsk)) continue;
 
-      const depthQty = take
-        ? askDepthQtyUpTo(candidate.book, price)
-        : candidate.book.bestBidSize;
-      const notionalCap = Math.min(
+      const notionalCap = makerEntryNotionalCap({
         remaining,
-        equity * ENTRY_ORDER_EQUITY_FRAC,
-        depthQty * price,
+        equity,
+        bidDepthNotional: candidate.bidDepthNotional,
         cashLeft,
-      );
+      });
       let qty = roundDownToIncrement(notionalCap / price, mins.qtyIncrement);
       const rememberedCap = state.sizeCaps[symbol];
       if (rememberedCap !== undefined) qty = Math.min(qty, rememberedCap);
       if (qty < mins.minQty) continue;
 
       log(
-        `${take ? "take" : "maker"} buy ${symbol} qty=${qty} px=${price} remaining=${remaining.toFixed(2)}`,
+        `maker buy ${symbol} qty=${qty} px=${price} remaining=${remaining.toFixed(2)}`,
       );
       const placed = await placeBuyWithRetry({
         state,

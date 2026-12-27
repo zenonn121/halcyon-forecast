@@ -9,7 +9,6 @@ import {
   ORDER_BID_DEPTH_FRAC,
   QTY_INCREMENT_DEFAULT,
   REQUOTE_BEHIND_TICKS,
-  TAKE_PROFIT_HIT_BID,
   VENUE_ORDER_EQUITY_CAP,
   isBindClientOrderId,
 } from "./config.js";
@@ -292,12 +291,10 @@ export function instrumentMins(instrument: Instrument | undefined): {
 }
 
 export function takeProfitLimit(bestBid: number, bestAsk: number | null, tick: number): number | null {
-  if (bestBid + 1e-12 >= TAKE_PROFIT_HIT_BID) {
-    return clampPrice(bestBid, tick);
-  }
   if (bestAsk !== null) {
     const improved = clampPrice(bestAsk - tick, tick);
-    if (improved !== null && improved > bestBid) return improved;
+    if (improved !== null && improved > bestBid + 1e-12) return improved;
+    return clampPrice(bestAsk, tick);
   }
   return clampPrice(bestBid, tick);
 }

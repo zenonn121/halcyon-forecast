@@ -59,11 +59,9 @@ export const EXPOSURE_OVER_CAP_FRAC = 0.1;
 export const STICKY_REPLACE_RATIO = 1.3;
 export const ENTRY_MIN_REMAINING_USD = 500;
 export const ENTRY_COOLDOWN_MS = 3 * 60 * 1000;
-export const ENTRY_TAKER_SLIPPAGE = 0.005;
-export const ENTRY_TAKER_MAX_PRICE = 0.9985;
-export const ENTRY_TAKER_MIN_NET_YIELD = 0.01;
 export const ENTRY_ORDER_EQUITY_FRAC = 0.05;
 export const STOP_REPLACE_COOLDOWN_MS = 5 * 60 * 1000;
+export const DAILY_FEE_GUARD_USD = 100;
 
 export const STOP_FROM_ENTRY = 0.045;
 export const STOP_FROM_PEAK = 0.055;
@@ -72,6 +70,8 @@ export const DAY_GUARD_STOP = 0.03;
 export const TAKE_PROFIT_BID = 0.995;
 export const TAKE_PROFIT_HIT_BID = 0.996;
 export const TAKE_PROFIT_MIN_HOURS = 48;
+export const TAKE_PROFIT_REPLACE_TICKS = 2;
+export const TAKE_PROFIT_REPLACE_MS = 5 * 60 * 1000;
 
 export const PAIR_LOCK_MAX_COST = 0.996;
 export const PROTECTIVE_STOP_MIN_VALUE = 500;

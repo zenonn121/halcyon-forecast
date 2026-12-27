@@ -52,6 +52,7 @@ export interface Account {
   long_market_value: string;
   starting_cash: string;
   as_of: string;
+  fees_total?: string;
 }
 
 export interface Position {
@@ -185,6 +186,8 @@ export interface BotState {
   behindTicks: Record<string, number>;
   lastBuyAt: Record<string, string>;
   lastStopReplaceAt: Record<string, string>;
+  dayFeesBaseline: number | null;
+  feeGuardLogged: boolean;
 }
 
 export interface Candidate {

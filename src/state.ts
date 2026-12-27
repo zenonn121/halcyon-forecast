@@ -24,6 +24,8 @@ export function emptyState(commit8: string, utcDay: string, equity: number): Bot
     behindTicks: {},
     lastBuyAt: {},
     lastStopReplaceAt: {},
+    dayFeesBaseline: null,
+    feeGuardLogged: false,
   };
 }
 
@@ -60,6 +62,11 @@ export function loadState(path = STATE_PATH): BotState | null {
       behindTicks: parsed.behindTicks ?? {},
       lastBuyAt: parsed.lastBuyAt ?? {},
       lastStopReplaceAt: parsed.lastStopReplaceAt ?? {},
+      dayFeesBaseline:
+        typeof parsed.dayFeesBaseline === "number" && Number.isFinite(parsed.dayFeesBaseline)
+          ? parsed.dayFeesBaseline
+          : null,
+      feeGuardLogged: Boolean(parsed.feeGuardLogged),
     };
   } catch {
     return null;
@@ -138,6 +145,8 @@ export function rollUtcDay(state: BotState, equity: number, now = new Date()): v
     state.dayStartEquity = equity;
     state.dayHalted = false;
     state.stoppedOut = {};
+    state.dayFeesBaseline = null;
+    state.feeGuardLogged = false;
   } else if (state.dayStartEquity <= 0) {
     state.dayStartEquity = equity;
   }
@@ -149,4 +158,16 @@ export function markStoppedOut(state: BotState, symbol: string): void {
 
 export function isStoppedOutToday(state: BotState, symbol: string): boolean {
   return state.stoppedOut[symbol] === state.utcDay;
+}
+
+export function syncDailyFeeBaseline(state: BotState, feesTotal: number): void {
+  if (state.dayFeesBaseline === null || !Number.isFinite(state.dayFeesBaseline)) {
+    state.dayFeesBaseline = Number.isFinite(feesTotal) ? feesTotal : 0;
+  }
+}
+
+export function todayFees(state: BotState, feesTotal: number): number {
+  const baseline = state.dayFeesBaseline ?? feesTotal;
+  if (!Number.isFinite(feesTotal) || !Number.isFinite(baseline)) return 0;
+  return Math.max(0, feesTotal - baseline);
 }
