@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -50,5 +50,30 @@ describe("state persistence", () => {
     assert.equal(again.seq, 3);
     const third = loadState(path);
     assert.equal(nextSeq(third!), 4);
+  });
+
+  it("loads a legacy state.json that lacks the new optional maps", () => {
+    const dir = mkdtempSync(join(tmpdir(), "halcyon-legacy-"));
+    const path = join(dir, "state.json");
+    const legacy = {
+      seq: 12,
+      commit8: "abcd1234",
+      utcDay: "2026-12-27",
+      dayStartEquity: 100000,
+      dayHalted: false,
+      positions: {},
+      resting: {},
+      lastMids: {},
+      lastMetaRefreshMs: 0,
+    };
+    writeFileSync(path, JSON.stringify(legacy));
+    const loaded = loadState(path);
+    assert.ok(loaded);
+    assert.equal(loaded!.seq, 12);
+    assert.deepEqual(loaded!.stoppedOut, {});
+    assert.deepEqual(loaded!.sizeCaps, {});
+    assert.deepEqual(loaded!.restStartedAt, {});
+    assert.deepEqual(loaded!.protectiveStops, {});
+    assert.equal(loaded!.stopOrdersUnsupported, false);
   });
 });

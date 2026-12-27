@@ -4,12 +4,14 @@ import {
   HARD_ORDER_EQUITY_FRAC,
   MAX_OPEN_ORDERS,
   MIN_QTY_DEFAULT,
+  ORDER_BID_DEPTH_FRAC,
   QTY_INCREMENT_DEFAULT,
-  REQUOTE_AGE_MS,
   REQUOTE_TICKS_BEHIND,
   TAKE_PROFIT_HIT_BID,
   VENUE_ORDER_EQUITY_CAP,
+  isBindClientOrderId,
 } from "./config.js";
+import { HttpError } from "./http.js";
 import { cancelOrder, placeOrder } from "./predictedClient.js";
 import {
   clampPrice,
@@ -63,9 +65,10 @@ export function sizeBuyQty(args: {
   cash: number;
   price: number;
   targetNotional: number;
-  touchDepthNotional: number;
+  bidDepthNotional: number;
   minQty: number;
   qtyIncrement: number;
+  symbolCapQty?: number;
 }): number {
   const { price } = args;
   if (!(price > 0) || !(price < 1)) return 0;
@@ -73,10 +76,13 @@ export function sizeBuyQty(args: {
     args.targetNotional,
     args.equity * HARD_ORDER_EQUITY_FRAC,
     args.equity * VENUE_ORDER_EQUITY_CAP,
-    args.touchDepthNotional * 0.5,
+    args.bidDepthNotional * ORDER_BID_DEPTH_FRAC,
     args.cash,
   ];
-  const notional = Math.min(...caps);
+  let notional = Math.min(...caps);
+  if (args.symbolCapQty !== undefined && args.symbolCapQty > 0) {
+    notional = Math.min(notional, args.symbolCapQty * price);
+  }
   let qty = roundDownToIncrement(notional / price, args.qtyIncrement);
   if (qty < args.minQty) return 0;
   if (qty * price > args.cash + 1e-9) {
@@ -118,32 +124,90 @@ export function buildLimitOrder(args: {
   return order;
 }
 
+export function buildStopOrder(args: {
+  state: BotState;
+  symbol: string;
+  qty: number;
+  stopPrice: number;
+  tick: number;
+  qtyIncrement: number;
+}): OrderRequest {
+  const seq = nextSeq(args.state);
+  const client_order_id = formatClientOrderId(args.state.commit8, seq);
+  const stop = clampPrice(args.stopPrice, args.tick);
+  if (stop === null) {
+    throw new Error(`stop price out of bounds: ${args.stopPrice}`);
+  }
+  return {
+    client_order_id,
+    symbol: args.symbol,
+    asset_class: "prediction",
+    side: "sell",
+    type: "stop",
+    time_in_force: "gtc",
+    qty: formatQty(args.qty, args.qtyIncrement),
+    stop_price: formatPrice(stop, args.tick),
+    position_effect: "close",
+  };
+}
+
+export function isProtectiveStopOrder(order: {
+  side: string;
+  type: string;
+}): boolean {
+  return order.side === "sell" && order.type === "stop";
+}
+
 export function shouldRequote(args: {
   order: VenueOrder;
   meta: RestingMeta | undefined;
   bestBid: number | null;
   tick: number;
   stillTargeted: boolean;
-  nowMs: number;
+  makerPrice: number | null;
 }): boolean {
+  if (isBindClientOrderId(args.order.client_order_id)) return false;
   if (!args.stillTargeted) return true;
-  const placedAt = Date.parse(args.meta?.placedAt ?? args.order.accepted_at);
-  if (Number.isFinite(placedAt) && args.nowMs - placedAt > REQUOTE_AGE_MS) {
+  const limit = Number(args.order.limit_price ?? args.meta?.limitPrice ?? 0);
+  if (args.order.side !== "buy" || args.bestBid === null) return false;
+  if (limit + 1e-12 < args.bestBid - REQUOTE_TICKS_BEHIND * args.tick) {
     return true;
   }
-  const limit = Number(args.order.limit_price ?? args.meta?.limitPrice ?? 0);
-  if (
-    args.order.side === "buy" &&
-    args.bestBid !== null &&
-    limit + 1e-12 < args.bestBid - REQUOTE_TICKS_BEHIND * args.tick
-  ) {
+  const bandTop = args.makerPrice ?? args.bestBid;
+  if (limit > bandTop + 1e-12) {
     return true;
   }
   return false;
 }
 
+export function samePrice(a: number, b: number, tick: number): boolean {
+  return Math.abs(a - b) <= tick / 2 + 1e-12;
+}
+
 export function remainingOpenSlots(openCount: number): number {
   return Math.max(0, MAX_OPEN_ORDERS - openCount);
+}
+
+export function parseSizeRejectMaxQty(error: unknown): number | null {
+  if (!(error instanceof HttpError)) return null;
+  try {
+    const parsed = JSON.parse(error.body) as {
+      details?: { max_qty?: string; reason?: string };
+      message?: string;
+    };
+    const reason = parsed.details?.reason ?? "";
+    const maxQty = Number(parsed.details?.max_qty);
+    if (
+      (reason === "volume_cap" || reason === "size_cap" || error.status === 422) &&
+      Number.isFinite(maxQty) &&
+      maxQty > 0
+    ) {
+      return maxQty;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export async function submitOrder(
@@ -153,6 +217,9 @@ export async function submitOrder(
   if (order.asset_class !== "prediction") {
     throw new Error("refusing non-prediction order");
   }
+  if (isBindClientOrderId(order.client_order_id)) {
+    throw new Error("refusing to place a bind-style client_order_id");
+  }
   if (dryRun) {
     console.log(`[dry-run] place ${JSON.stringify(order)}`);
     return null;
@@ -161,18 +228,24 @@ export async function submitOrder(
 }
 
 export async function submitCancel(
-  orderId: string,
+  order: { id: string; client_order_id?: string },
   dryRun: boolean,
-): Promise<void> {
+): Promise<boolean> {
+  if (isBindClientOrderId(order.client_order_id)) {
+    console.log(`skip cancel of bind order ${order.id}`);
+    return false;
+  }
   if (dryRun) {
-    console.log(`[dry-run] cancel ${orderId}`);
-    return;
+    console.log(`[dry-run] cancel ${order.id}`);
+    return true;
   }
   try {
-    await cancelOrder(orderId);
+    await cancelOrder(order.id);
+    return true;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    console.error(`cancel ${orderId} failed: ${detail}`);
+    console.error(`cancel ${order.id} failed: ${detail}`);
+    return false;
   }
 }
 
@@ -202,4 +275,24 @@ export function takeProfitLimit(bestBid: number, bestAsk: number | null, tick: n
 
 export function exitLimitPrice(bestBid: number, tick: number): number | null {
   return clampPrice(bestBid, tick);
+}
+
+export function ladderBuyPrices(
+  bestBid: number,
+  bestAsk: number,
+  tick: number,
+  makerPrice: number,
+): number[] {
+  const prices: number[] = [];
+  const top = clampPrice(makerPrice, tick);
+  if (top !== null && top < bestAsk) prices.push(top);
+  const atBid = clampPrice(bestBid, tick);
+  if (atBid !== null && atBid < bestAsk && !prices.some((p) => samePrice(p, atBid, tick))) {
+    prices.push(atBid);
+  }
+  const below = clampPrice(bestBid - tick, tick);
+  if (below !== null && below < bestAsk && !prices.some((p) => samePrice(p, below, tick))) {
+    prices.push(below);
+  }
+  return prices;
 }

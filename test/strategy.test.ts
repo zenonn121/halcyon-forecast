@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   allocateCapital,
+  bidDepthWithinCents,
   bookIsLiquid,
   buildCandidates,
   detectPairLocks,
@@ -9,9 +10,13 @@ import {
   isInRaceWindow,
   isSecondaryEligible,
   makerEntryPrice,
+  protectiveStopLevel,
+  scoreCandidate,
+  shouldReplaceProtectiveStop,
   skipInstrument,
 } from "../src/strategy.js";
 import type {
+  Candidate,
   GammaMarket,
   Instrument,
   MarketInfo,
@@ -20,15 +25,25 @@ import type {
 } from "../src/types.js";
 
 function book(partial: Partial<OrderBook> & Pick<OrderBook, "bestBid" | "bestAsk">): OrderBook {
+  const bestBid = partial.bestBid;
+  const bestAsk = partial.bestAsk;
+  const bestBidSize = partial.bestBidSize ?? 2500;
+  const bestAskSize = partial.bestAskSize ?? 2500;
   return {
     tokenId: "t",
-    bids: partial.bestBid !== null ? [{ price: partial.bestBid, size: partial.bestBidSize ?? 500 }] : [],
-    asks: partial.bestAsk !== null ? [{ price: partial.bestAsk, size: partial.bestAskSize ?? 500 }] : [],
-    bestBidSize: 500,
-    bestAskSize: 500,
+    bids:
+      partial.bids ??
+      (bestBid !== null ? [{ price: bestBid, size: bestBidSize }] : []),
+    asks:
+      partial.asks ??
+      (bestAsk !== null ? [{ price: bestAsk, size: bestAskSize }] : []),
+    bestBidSize,
+    bestAskSize,
     tickSize: 0.001,
     minOrderSize: 5,
     ...partial,
+    bestBid,
+    bestAsk,
   };
 }
 
@@ -51,6 +66,40 @@ function instrument(symbol: string, extra: Partial<Instrument> = {}): Instrument
     settlement_style: "binary_cash",
     leverage_factor: "1",
     ...extra,
+  };
+}
+
+function candidate(partial: Partial<Candidate> & Pick<Candidate, "instrument" | "score" | "clusterId" | "pMaker" | "bidDepthNotional">): Candidate {
+  const symbol = partial.instrument.symbol;
+  return {
+    market: { symbol, question: symbol, outcome: "Yes" },
+    gamma: {
+      slug: symbol,
+      question: symbol,
+      endDate: "2027-01-01T00:00:00Z",
+      clobTokenIds: ["a", "b"],
+      outcomes: ["Yes", "No"],
+      tickSize: 0.001,
+      minOrderSize: 5,
+      negRisk: false,
+      active: true,
+      closed: false,
+    },
+    book: book({ bestBid: 0.94, bestAsk: 0.943 }),
+    question: symbol,
+    endDate: new Date("2027-01-01T00:00:00Z"),
+    hoursToExpiry: 100,
+    daysToExpiry: 4,
+    inWindow: true,
+    secondary: false,
+    bestBid: 0.94,
+    bestAsk: 0.943,
+    spread: 0.003,
+    tick: 0.001,
+    touchDepthNotional: partial.bidDepthNotional,
+    rawYield: 0.06,
+    tokenId: "a",
+    ...partial,
   };
 }
 
@@ -97,7 +146,7 @@ describe("expiry filtering", () => {
     assert.equal(skipInstrument(instrument("AAA_YES.POLYMARKET")), false);
   });
 
-  it("builds only liquid in-window favourites", () => {
+  it("builds liquid in-window favourites including 0.99 prices", () => {
     const inst = instrument("FAV_YES.POLYMARKET");
     const markets = new Map<string, MarketInfo>([
       [inst.symbol, { symbol: inst.symbol, question: "Will FAV happen?", outcome: "Yes", url: "https://polymarket.com/market/fav" }],
@@ -118,7 +167,7 @@ describe("expiry filtering", () => {
       instruments: [inst],
       markets,
       gammaBySlug: new Map([["fav", gamma]]),
-      books: new Map([["yes", book({ bestBid: 0.94, bestAsk: 0.943, bestBidSize: 800, bestAskSize: 800 })]]),
+      books: new Map([["yes", book({ bestBid: 0.992, bestAsk: 0.995, bestBidSize: 2000, bestAskSize: 20 })]]),
       tokenBySymbol: new Map([[inst.symbol, "yes"]]),
       slugBySymbol: new Map([[inst.symbol, "fav"]]),
       now: new Date("2026-12-27T00:00:00Z"),
@@ -126,15 +175,41 @@ describe("expiry filtering", () => {
     });
     assert.equal(candidates.length, 1);
     assert.equal(candidates[0]?.inWindow, true);
-    assert.ok((candidates[0]?.pMaker ?? 1) < 0.943);
+    assert.ok((candidates[0]?.pMaker ?? 0) >= 0.992);
+    assert.ok((candidates[0]?.pMaker ?? 1) <= 0.9985);
   });
 });
 
 describe("liquidity gate", () => {
-  it("requires touch depth of at least $200 and spread <= 0.04", () => {
-    assert.equal(bookIsLiquid(book({ bestBid: 0.94, bestAsk: 0.95, bestBidSize: 300, bestAskSize: 300 })), true);
-    assert.equal(bookIsLiquid(book({ bestBid: 0.94, bestAsk: 0.99, bestBidSize: 300, bestAskSize: 300 })), false);
-    assert.equal(bookIsLiquid(book({ bestBid: 0.94, bestAsk: 0.95, bestBidSize: 10, bestAskSize: 10 })), false);
+  it("uses 2-cent bid depth of at least $1000 and ignores thin asks", () => {
+    const deepBidThinAsk = book({
+      bestBid: 0.94,
+      bestAsk: 0.95,
+      bestBidSize: 2000,
+      bestAskSize: 5,
+      bids: [
+        { price: 0.94, size: 800 },
+        { price: 0.925, size: 800 },
+      ],
+    });
+    assert.ok(bidDepthWithinCents(deepBidThinAsk) >= 1000);
+    assert.equal(bookIsLiquid(deepBidThinAsk), true);
+    assert.equal(
+      bookIsLiquid(book({ bestBid: 0.94, bestAsk: 0.99, bestBidSize: 3000, bestAskSize: 3000 })),
+      false,
+    );
+    assert.equal(
+      bookIsLiquid(book({ bestBid: 0.94, bestAsk: 0.95, bestBidSize: 10, bestAskSize: 5000 })),
+      false,
+    );
+  });
+});
+
+describe("ranking", () => {
+  it("ranks higher carry-per-day above crowded 0.99 contracts", () => {
+    const rich = scoreCandidate(0.94, 4, 5000, 0.003);
+    const crowded = scoreCandidate(0.995, 4, 5000, 0.003);
+    assert.ok(rich > crowded);
   });
 });
 
@@ -237,56 +312,109 @@ describe("tail-risk stops and close_only exits", () => {
 });
 
 describe("allocation caps", () => {
-  it("never sizes a single add above the contract and cluster caps", () => {
-    const mk = (symbol: string, clusterId: string, score: number) => ({
-      instrument: instrument(symbol, { event_id: clusterId }),
-      market: { symbol, question: symbol, outcome: "Yes" },
-      gamma: {
-        slug: symbol,
-        question: symbol,
-        endDate: "2027-01-01T00:00:00Z",
-        clobTokenIds: ["a", "b"],
-        outcomes: ["Yes", "No"],
-        tickSize: 0.001,
-        minOrderSize: 5,
-        negRisk: false,
-        active: true,
-        closed: false,
-      },
-      book: book({ bestBid: 0.94, bestAsk: 0.943 }),
-      question: symbol,
-      endDate: new Date("2027-01-01T00:00:00Z"),
-      hoursToExpiry: 100,
-      daysToExpiry: 4,
-      inWindow: true,
-      secondary: false,
-      pMaker: 0.941,
-      bestBid: 0.94,
-      bestAsk: 0.943,
-      spread: 0.003,
-      tick: 0.001,
-      touchDepthNotional: 800,
-      rawYield: 0.06,
-      score,
-      clusterId,
-      tokenId: "a",
-    });
-
+  it("gives the top deep in-window name up to 25% and keeps cluster exposure <= 30%", () => {
     const targets = allocateCapital({
       candidates: [
-        mk("CUBA_A_YES.POLYMARKET", "cuba", 3),
-        mk("CUBA_B_YES.POLYMARKET", "cuba", 2),
-        mk("CUBA_C_YES.POLYMARKET", "cuba", 1),
+        candidate({
+          instrument: instrument("TOP_YES.POLYMARKET", { event_id: "top" }),
+          score: 9,
+          clusterId: "top",
+          pMaker: 0.941,
+          bidDepthNotional: 25_000,
+        }),
+        candidate({
+          instrument: instrument("CUBA_A_YES.POLYMARKET", { event_id: "cuba" }),
+          score: 3,
+          clusterId: "cuba",
+          pMaker: 0.941,
+          bidDepthNotional: 8_000,
+        }),
+        candidate({
+          instrument: instrument("CUBA_B_YES.POLYMARKET", { event_id: "cuba" }),
+          score: 2,
+          clusterId: "cuba",
+          pMaker: 0.941,
+          bidDepthNotional: 8_000,
+        }),
+        candidate({
+          instrument: instrument("CUBA_C_YES.POLYMARKET", { event_id: "cuba" }),
+          score: 1,
+          clusterId: "cuba",
+          pMaker: 0.941,
+          bidDepthNotional: 8_000,
+        }),
       ],
       equity: 100_000,
       heldNotional: new Map(),
       heldClusterNotional: new Map(),
       shortDatedInventoryFrac: 0,
     });
-    const clusterTotal = targets.reduce((s, t) => s + t.targetNotional, 0);
-    assert.ok(clusterTotal <= 18_000 + 1e-6);
-    for (const t of targets) {
-      assert.ok(t.targetNotional <= 10_000 + 1e-6);
-    }
+    const top = targets.find((t) => t.symbol === "TOP_YES.POLYMARKET");
+    assert.ok(top);
+    assert.ok(top!.targetNotional <= 25_000 + 1e-6);
+    assert.ok(top!.targetNotional > 12_000);
+    const cubaTotal = targets
+      .filter((t) => t.symbol.startsWith("CUBA_"))
+      .reduce((s, t) => s + t.targetNotional, 0);
+    assert.ok(cubaTotal <= 30_000 + 1e-6);
+    const deployed = targets.reduce((s, t) => s + t.targetNotional, 0);
+    assert.ok(deployed <= 80_000 + 1e-6);
+  });
+
+  it("counts resting exposure already present in heldNotional", () => {
+    const targets = allocateCapital({
+      candidates: [
+        candidate({
+          instrument: instrument("HELD_YES.POLYMARKET"),
+          score: 5,
+          clusterId: "held",
+          pMaker: 0.941,
+          bidDepthNotional: 8_000,
+        }),
+      ],
+      equity: 100_000,
+      heldNotional: new Map([["HELD_YES.POLYMARKET", 11_000]]),
+      heldClusterNotional: new Map([["held", 11_000]]),
+      shortDatedInventoryFrac: 0,
+    });
+    assert.equal(targets.length, 1);
+    assert.ok((targets[0]?.targetNotional ?? 0) <= 12_000 + 1e-6);
+  });
+});
+
+describe("protective stops", () => {
+  it("uses the higher of entry-4.5c and peak-5.5c, rounded to tick", () => {
+    assert.equal(protectiveStopLevel(0.94, 0.96, 0.001), 0.905);
+    assert.equal(protectiveStopLevel(0.94, 0.94, 0.001), 0.895);
+  });
+
+  it("replaces a stop only when qty changes by more than 10% or the level moves by 1 cent", () => {
+    assert.equal(
+      shouldReplaceProtectiveStop({
+        existingQty: 100,
+        existingStop: 0.895,
+        nextQty: 105,
+        nextStop: 0.895,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldReplaceProtectiveStop({
+        existingQty: 100,
+        existingStop: 0.895,
+        nextQty: 120,
+        nextStop: 0.895,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldReplaceProtectiveStop({
+        existingQty: 100,
+        existingStop: 0.895,
+        nextQty: 100,
+        nextStop: 0.905,
+      }),
+      true,
+    );
   });
 });

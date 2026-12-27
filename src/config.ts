@@ -26,34 +26,37 @@ export const MIN_QTY_DEFAULT = 5;
 export const QTY_INCREMENT_DEFAULT = 0.01;
 export const PRICE_INCREMENT_DEFAULT = 0.01;
 
-export const MAX_OPEN_ORDERS = 30;
+export const MAX_OPEN_ORDERS = 80;
 export const VENUE_OPEN_ORDER_CAP = 200;
 export const VENUE_ORDER_EQUITY_CAP = 0.25;
-export const MAX_ORDER_EQUITY_FRAC = 0.06;
-export const HARD_ORDER_EQUITY_FRAC = 0.08;
+export const MAX_ORDER_EQUITY_FRAC = 0.1;
+export const HARD_ORDER_EQUITY_FRAC = 0.1;
 
-export const SINGLE_CONTRACT_CAP = 0.1;
-export const SINGLE_CONTRACT_CAP_LOW_P = 0.06;
+export const TOP_CONTRACT_CAP = 0.25;
+export const TOP_CONTRACT_MIN_BID_DEPTH = 20_000;
+export const SINGLE_CONTRACT_CAP = 0.12;
+export const SINGLE_CONTRACT_CAP_LOW_P = 0.08;
 export const LOW_P_THRESHOLD = 0.9;
-export const CLUSTER_CAP = 0.18;
+export const CLUSTER_CAP = 0.3;
 export const PORTFOLIO_TARGET_MIN = 0.65;
 export const PORTFOLIO_TARGET_MAX = 0.8;
-export const CASH_BUFFER_MIN = 0.2;
+export const CASH_BUFFER_MIN = 0.15;
 export const SECONDARY_SLEEVE_CAP = 0.15;
 
-export const MIN_TOUCH_DEPTH_USD = 200;
+export const BID_DEPTH_BAND = 0.02;
+export const MIN_BID_DEPTH_USD = 1_000;
+export const ORDER_BID_DEPTH_FRAC = 0.25;
 export const MAX_SPREAD = 0.04;
 export const P_MAKER_MIN = 0.82;
-export const P_MAKER_MAX = 0.988;
+export const P_MAKER_MAX = 0.9985;
 export const SECONDARY_MIN_P = 0.9;
 export const SECONDARY_MAX_DAYS_AFTER = 14;
 
-export const REQUOTE_AGE_MS = 3 * 60 * 1000;
 export const REQUOTE_TICKS_BEHIND = 2;
-export const TAKER_FALLBACK_HOURS = 36;
+export const TAKER_FALLBACK_REST_MS = 20 * 60 * 1000;
 export const TAKER_FALLBACK_SPREAD = 0.01;
 export const TAKER_FALLBACK_NET_YIELD = 0.015;
-export const TAKER_FALLBACK_REQUOTE_CYCLES = 2;
+export const TAKER_FALLBACK_HALF_TARGET = 0.5;
 
 export const STOP_FROM_ENTRY = 0.045;
 export const STOP_FROM_PEAK = 0.055;
@@ -64,10 +67,13 @@ export const TAKE_PROFIT_HIT_BID = 0.996;
 export const TAKE_PROFIT_MIN_HOURS = 48;
 
 export const PAIR_LOCK_MAX_COST = 0.996;
+export const PROTECTIVE_STOP_MIN_VALUE = 500;
+export const PROTECTIVE_STOP_QTY_CHANGE = 0.1;
+export const PROTECTIVE_STOP_LEVEL_MOVE = 0.01;
 
 export const COMMIT8_PATTERN = /^[0-9a-f]{8}$/;
 export const CLIENT_ORDER_ID_PATTERN = /^mf1\.[0-9a-f]{8}\.[1-9][0-9]*$/;
-
+export const BIND_ORDER_PREFIX = "mf1:";
 export const PREDICTION_SYMBOL_PATTERN =
   /^[A-Z0-9_]+_(YES|NO)\.POLYMARKET$/;
 
@@ -81,4 +87,8 @@ export function parseArgs(argv: string[]): { dryRun: boolean; once: boolean } {
     dryRun: argv.includes("--dry-run"),
     once: argv.includes("--once"),
   };
+}
+
+export function isBindClientOrderId(clientOrderId: string | undefined): boolean {
+  return typeof clientOrderId === "string" && clientOrderId.startsWith(BIND_ORDER_PREFIX);
 }

@@ -39,8 +39,47 @@ describe("correlation clustering", () => {
     assert.equal(clusters.get("B_YES.POLYMARKET"), clusters.get("C_YES.POLYMARKET"));
   });
 
-  it("detects the requested topic keywords", () => {
-    assert.deepEqual(topicKeys("Israel Iran ceasefire talks"), ["topic:israel-iran"]);
+  it("does not merge unrelated ceasefire markets", () => {
+    const clusters = clusterContracts([
+      {
+        symbol: "ISRAEL_IRAN_YES.POLYMARKET",
+        eventId: "evt_ii",
+        question: "Israel Iran ceasefire by January 31?",
+      },
+      {
+        symbol: "US_IRAN_YES.POLYMARKET",
+        eventId: "evt_ui",
+        question: "US Iran ceasefire by January 31?",
+      },
+      {
+        symbol: "RUSSIA_UKRAINE_YES.POLYMARKET",
+        eventId: "evt_ru",
+        question: "Russia Ukraine ceasefire by January 31?",
+      },
+      {
+        symbol: "PUTIN_YES.POLYMARKET",
+        eventId: "evt_putin",
+        question: "Will Putin announce a ceasefire?",
+      },
+    ]);
+    assert.notEqual(
+      clusters.get("ISRAEL_IRAN_YES.POLYMARKET"),
+      clusters.get("US_IRAN_YES.POLYMARKET"),
+    );
+    assert.notEqual(
+      clusters.get("ISRAEL_IRAN_YES.POLYMARKET"),
+      clusters.get("RUSSIA_UKRAINE_YES.POLYMARKET"),
+    );
+    assert.equal(
+      clusters.get("RUSSIA_UKRAINE_YES.POLYMARKET"),
+      clusters.get("PUTIN_YES.POLYMARKET"),
+    );
+    assert.equal(topicKeys("ceasefire talks resume").length, 0);
+  });
+
+  it("detects subject keywords", () => {
+    assert.ok(topicKeys("Israel Iran talks").includes("topic:israel-iran"));
+    assert.ok(topicKeys("US Iran deal").includes("topic:us-iran"));
     assert.ok(topicKeys("Russia Ukraine front line").includes("topic:russia-ukraine"));
     assert.ok(topicKeys("FOMC rate decision").includes("topic:fed"));
     assert.ok(topicKeys("Bitcoin ETF flows").includes("topic:btc"));
