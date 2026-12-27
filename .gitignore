@@ -1,0 +1,16 @@
+.env
+*.env
+.env.*
+secrets/
+*.pem
+*.key
+*-keypair.json
+claim.json
+PREDICTED_API_KEY*
+state/
+*.state.json
+.*-state.json
+node_modules/
+__pycache__/
+*.log
+*.pid
