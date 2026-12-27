@@ -2,8 +2,10 @@ import type { Instrument, MarketInfo } from "./types.js";
 
 export const TOPIC_PATTERNS: Array<{ id: string; re: RegExp }> = [
   { id: "cuba", re: /\b(cuba|cuban|diaz[- ]?canel|díaz[- ]?canel)\b/i },
-  { id: "israel-iran", re: /\b(israel|israeli|iran|iranian|ceasefire)\b/i },
-  { id: "russia-ukraine", re: /\b(russia|russian|ukraine|ukrainian)\b/i },
+  { id: "israel-iran", re: /\b(israel|israeli)\b/i },
+  { id: "us-iran", re: /\b((united states|u\.s\.a?|usa|\bus\b).{0,40}\biran|\biran.{0,40}(united states|u\.s\.a?|usa|\bus\b))\b/i },
+  { id: "iran", re: /\b(iran|iranian)\b/i },
+  { id: "russia-ukraine", re: /\b(russia|russian|ukraine|ukrainian|putin)\b/i },
   { id: "fed", re: /\b(fed|fomc|federal reserve|interest rate|rate cut|rate hike)\b/i },
   { id: "btc", re: /\b(btc|bitcoin)\b/i },
   { id: "eth", re: /\b(eth|ethereum)\b/i },
@@ -11,9 +13,30 @@ export const TOPIC_PATTERNS: Array<{ id: string; re: RegExp }> = [
 
 export function topicKeys(text: string): string[] {
   const keys: string[] = [];
-  for (const topic of TOPIC_PATTERNS) {
-    if (topic.re.test(text)) keys.push(`topic:${topic.id}`);
+  const israel = /\b(israel|israeli)\b/i.test(text);
+  const iran = /\b(iran|iranian)\b/i.test(text);
+  const us = /\b(united states|u\.s\.a?|usa|\bus\b)\b/i.test(text);
+
+  if (/\b(cuba|cuban|diaz[- ]?canel|díaz[- ]?canel)\b/i.test(text)) {
+    keys.push("topic:cuba");
   }
+  if (israel && iran) {
+    keys.push("topic:israel-iran");
+  } else if (us && iran) {
+    keys.push("topic:us-iran");
+  } else if (israel) {
+    keys.push("topic:israel-iran");
+  } else if (iran) {
+    keys.push("topic:iran");
+  }
+  if (/\b(russia|russian|ukraine|ukrainian|putin)\b/i.test(text)) {
+    keys.push("topic:russia-ukraine");
+  }
+  if (/\b(fed|fomc|federal reserve|interest rate|rate cut|rate hike)\b/i.test(text)) {
+    keys.push("topic:fed");
+  }
+  if (/\b(btc|bitcoin)\b/i.test(text)) keys.push("topic:btc");
+  if (/\b(eth|ethereum)\b/i.test(text)) keys.push("topic:eth");
   return keys;
 }
 

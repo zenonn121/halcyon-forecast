@@ -14,6 +14,11 @@ export function emptyState(commit8: string, utcDay: string, equity: number): Bot
     resting: {},
     lastMids: {},
     lastMetaRefreshMs: 0,
+    stoppedOut: {},
+    sizeCaps: {},
+    restStartedAt: {},
+    protectiveStops: {},
+    stopOrdersUnsupported: false,
   };
 }
 
@@ -40,6 +45,11 @@ export function loadState(path = STATE_PATH): BotState | null {
       lastMids: parsed.lastMids ?? {},
       lastMetaRefreshMs:
         typeof parsed.lastMetaRefreshMs === "number" ? parsed.lastMetaRefreshMs : 0,
+      stoppedOut: parsed.stoppedOut ?? {},
+      sizeCaps: parsed.sizeCaps ?? {},
+      restStartedAt: parsed.restStartedAt ?? {},
+      protectiveStops: parsed.protectiveStops ?? {},
+      stopOrdersUnsupported: Boolean(parsed.stopOrdersUnsupported),
     };
   } catch {
     return null;
@@ -117,7 +127,16 @@ export function rollUtcDay(state: BotState, equity: number, now = new Date()): v
     state.utcDay = day;
     state.dayStartEquity = equity;
     state.dayHalted = false;
+    state.stoppedOut = {};
   } else if (state.dayStartEquity <= 0) {
     state.dayStartEquity = equity;
   }
+}
+
+export function markStoppedOut(state: BotState, symbol: string): void {
+  state.stoppedOut[symbol] = state.utcDay;
+}
+
+export function isStoppedOutToday(state: BotState, symbol: string): boolean {
+  return state.stoppedOut[symbol] === state.utcDay;
 }

@@ -1,13 +1,16 @@
 import {
+  BID_DEPTH_BAND,
+  CASH_BUFFER_MIN,
   CLUSTER_CAP,
   DAY_DRAWDOWN_HALT,
   DAY_GUARD_STOP,
   LOW_P_THRESHOLD,
   MAX_ORDER_EQUITY_FRAC,
   MAX_SPREAD,
-  MIN_TOUCH_DEPTH_USD,
+  MIN_BID_DEPTH_USD,
   MPPM_GAMMA,
   MPPM_PERIODS_PER_YEAR,
+  ORDER_BID_DEPTH_FRAC,
   PAIR_LOCK_MAX_COST,
   P_MAKER_MAX,
   P_MAKER_MIN,
@@ -23,6 +26,8 @@ import {
   TAKE_PROFIT_BID,
   TAKE_PROFIT_MIN_HOURS,
   TAKER_FEE_RATE,
+  TOP_CONTRACT_CAP,
+  TOP_CONTRACT_MIN_BID_DEPTH,
 } from "./config.js";
 import { clusterFromUniverse } from "./clustering.js";
 import type {
@@ -113,10 +118,29 @@ export function probabilityConfidence(p: number): number {
   return p ** 4;
 }
 
-export function liquidityFactor(touchDepthNotional: number, spread: number): number {
-  const depth = Math.min(1, touchDepthNotional / 1000);
+export function liquidityFactor(bidDepthNotional: number, spread: number): number {
+  const depth = Math.min(1, bidDepthNotional / 5_000);
   const tight = Math.max(0, 1 - spread / MAX_SPREAD);
   return Math.max(0.05, depth * tight);
+}
+
+export function bidDepthWithinCents(
+  book: OrderBook,
+  band = BID_DEPTH_BAND,
+): number {
+  if (book.bestBid === null) return 0;
+  const floor = book.bestBid - band;
+  const levels =
+    book.bids.length > 0
+      ? book.bids
+      : [{ price: book.bestBid, size: book.bestBidSize }];
+  let notional = 0;
+  for (const level of levels) {
+    if (level.price + 1e-12 >= floor) {
+      notional += level.price * level.size;
+    }
+  }
+  return notional;
 }
 
 export function hoursUntil(end: Date, now: Date): number {
@@ -155,20 +179,34 @@ export function bookIsLiquid(book: OrderBook): boolean {
   if (!(book.bestBid < book.bestAsk)) return false;
   const spread = book.bestAsk - book.bestBid;
   if (spread > MAX_SPREAD + 1e-12) return false;
-  const touchDepth = Math.min(
-    book.bestBid * book.bestBidSize,
-    book.bestAsk * book.bestAskSize,
-  );
-  return touchDepth + 1e-9 >= MIN_TOUCH_DEPTH_USD;
+  return bidDepthWithinCents(book) + 1e-9 >= MIN_BID_DEPTH_USD;
 }
 
-export function scoreCandidate(pMaker: number, daysToExpiry: number, touchDepth: number, spread: number): number {
+export function scoreCandidate(
+  pMaker: number,
+  daysToExpiry: number,
+  bidDepth: number,
+  spread: number,
+): number {
   const rawYield = (1 - pMaker) / pMaker;
   const days = Math.max(0.5, daysToExpiry);
-  return (rawYield / days) * probabilityConfidence(pMaker) * liquidityFactor(touchDepth, spread);
+  const carryPerDay = rawYield / days;
+  const riskPenalty = 0.55 + 0.45 * pMaker;
+  const crowdedHighPrice = pMaker >= 0.99 ? 0.35 : 1;
+  return carryPerDay * riskPenalty * crowdedHighPrice * liquidityFactor(bidDepth, spread);
 }
 
-export function contractCapFrac(pMaker: number): number {
+export function contractCapFrac(
+  pMaker: number,
+  opts: { topRanked: boolean; bidDepthNotional: number; inWindow: boolean },
+): number {
+  if (
+    opts.topRanked &&
+    opts.inWindow &&
+    opts.bidDepthNotional + 1e-9 >= TOP_CONTRACT_MIN_BID_DEPTH
+  ) {
+    return TOP_CONTRACT_CAP;
+  }
   return pMaker < LOW_P_THRESHOLD ? SINGLE_CONTRACT_CAP_LOW_P : SINGLE_CONTRACT_CAP;
 }
 
@@ -213,11 +251,8 @@ export function buildCandidates(args: {
     if (!inWindow && !secondary) continue;
 
     if (pMaker < P_MAKER_MIN) continue;
-    if (pMaker > P_MAKER_MAX) {
-      const rawYield = (1 - pMaker) / pMaker;
-      const annualized = rawYield * (365 / daysToExpiry);
-      if (!(hoursToExpiry < 36 && annualized > 2)) continue;
-    }
+    const maxPrice = inWindow ? P_MAKER_MAX : 0.988;
+    if (pMaker > maxPrice + 1e-12) continue;
 
     if (secondary) {
       const mid = (book.bestBid + book.bestAsk) / 2;
@@ -228,11 +263,9 @@ export function buildCandidates(args: {
     }
 
     const spread = book.bestAsk - book.bestBid;
-    const touchDepthNotional = Math.min(
-      book.bestBid * book.bestBidSize,
-      book.bestAsk * book.bestAskSize,
-    );
-    const score = scoreCandidate(pMaker, daysToExpiry, touchDepthNotional, spread);
+    const bidDepthNotional = bidDepthWithinCents(book);
+    const touchDepthNotional = bidDepthNotional;
+    const score = scoreCandidate(pMaker, daysToExpiry, bidDepthNotional, spread);
     out.push({
       instrument,
       market,
@@ -250,6 +283,7 @@ export function buildCandidates(args: {
       spread,
       tick,
       touchDepthNotional,
+      bidDepthNotional,
       rawYield: (1 - pMaker) / pMaker,
       score,
       clusterId: clusters.get(instrument.symbol) ?? instrument.symbol,
@@ -282,9 +316,10 @@ export function allocateCapital(args: {
     }
   }
 
-  const portfolioCap = equity * PORTFOLIO_TARGET_MAX;
+  const portfolioCap = Math.min(equity * PORTFOLIO_TARGET_MAX, equity * (1 - CASH_BUFFER_MIN));
   const secondaryCap = equity * SECONDARY_SLEEVE_CAP;
   const shortDatedCapped = args.shortDatedInventoryFrac >= 0.5;
+  const topSymbol = args.candidates.find((c) => c.inWindow)?.instrument.symbol;
 
   for (const candidate of args.candidates) {
     if (deployed >= portfolioCap) break;
@@ -293,7 +328,11 @@ export function allocateCapital(args: {
     }
 
     const symbol = candidate.instrument.symbol;
-    const capFrac = contractCapFrac(candidate.pMaker);
+    const capFrac = contractCapFrac(candidate.pMaker, {
+      topRanked: symbol === topSymbol,
+      bidDepthNotional: candidate.bidDepthNotional,
+      inWindow: candidate.inWindow,
+    });
     const current = contractUsed.get(symbol) ?? 0;
     const clusterCurrent = clusterUsed.get(candidate.clusterId) ?? 0;
     const contractRoom = equity * capFrac - current;
@@ -325,8 +364,29 @@ export function allocateCapital(args: {
   return targets;
 }
 
-export function orderNotionalCap(equity: number, touchDepthNotional: number): number {
-  return Math.min(equity * MAX_ORDER_EQUITY_FRAC, touchDepthNotional * 0.5);
+export function orderNotionalCap(equity: number, bidDepthNotional: number): number {
+  return Math.min(equity * MAX_ORDER_EQUITY_FRAC, bidDepthNotional * ORDER_BID_DEPTH_FRAC);
+}
+
+export function protectiveStopLevel(
+  avgEntry: number,
+  peakBid: number,
+  tick: number,
+): number | null {
+  const raw = Math.max(avgEntry - STOP_FROM_ENTRY, peakBid - STOP_FROM_PEAK);
+  return clampPrice(raw, tick);
+}
+
+export function shouldReplaceProtectiveStop(args: {
+  existingQty: number;
+  existingStop: number;
+  nextQty: number;
+  nextStop: number;
+}): boolean {
+  if (!(args.existingQty > 0)) return true;
+  const qtyChange = Math.abs(args.nextQty - args.existingQty) / args.existingQty;
+  if (qtyChange > 0.1 + 1e-12) return true;
+  return Math.abs(args.nextStop - args.existingStop) + 1e-12 >= 0.01;
 }
 
 export function detectPairLocks(args: {

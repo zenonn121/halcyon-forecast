@@ -79,6 +79,7 @@ export interface VenueOrder {
   qty?: string;
   filled_qty: string;
   limit_price?: string;
+  stop_price?: string;
   accepted_at: string;
   updated_at: string;
 }
@@ -154,7 +155,13 @@ export interface RestingMeta {
   limitPrice: number;
   placedAt: string;
   requoteCycles: number;
-  intent: "entry" | "exit" | "pair" | "take_profit";
+  intent: "entry" | "exit" | "pair" | "take_profit" | "stop";
+}
+
+export interface ProtectiveStopTrack {
+  orderId: string;
+  qty: number;
+  stopPrice: number;
 }
 
 export interface BotState {
@@ -167,6 +174,11 @@ export interface BotState {
   resting: Record<string, RestingMeta>;
   lastMids: Record<string, number>;
   lastMetaRefreshMs: number;
+  stoppedOut: Record<string, string>;
+  sizeCaps: Record<string, number>;
+  restStartedAt: Record<string, string>;
+  protectiveStops: Record<string, ProtectiveStopTrack>;
+  stopOrdersUnsupported: boolean;
 }
 
 export interface Candidate {
@@ -186,6 +198,7 @@ export interface Candidate {
   spread: number;
   tick: number;
   touchDepthNotional: number;
+  bidDepthNotional: number;
   rawYield: number;
   score: number;
   clusterId: string;
