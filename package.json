@@ -1,0 +1,22 @@
+{
+  "name": "halcyon-forecast",
+  "version": "1.0.0",
+  "description": "Halcyon Forecast: live prediction-market trading bot for predicted.gg",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "tsx src/bot.ts",
+    "bot": "tsx src/bot.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
