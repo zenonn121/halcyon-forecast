@@ -6,7 +6,7 @@ import {
   STATE_PATH,
   ENTRY_COOLDOWN_MS,
   ENTRY_MIN_REMAINING_USD,
-  ENTRY_ORDER_EQUITY_FRAC,
+  DAILY_FEE_GUARD_USD,
   EXPOSURE_OVER_CAP_FRAC,
   INVALID_CANDIDATE_TICKS,
   REQUOTE_BEHIND_TICKS,
@@ -44,19 +44,20 @@ import {
   rememberResting,
   rollUtcDay,
   saveState,
+  syncDailyFeeBaseline,
+  todayFees,
   upsertPositionTrack,
   utcDayStamp,
 } from "./state.js";
 import {
-  aggressiveBuyLimit,
   allocateCapital,
-  askDepthQtyUpTo,
   buildCandidates,
-  canTakeAtLimit,
   clampPrice,
   contractCapFrac,
   detectPairLocks,
   evaluateExit,
+  makerEntryNotionalCap,
+  makerEntryPrice,
   orderNotionalCap,
   pairKey,
   protectiveStopLevel,
@@ -310,7 +311,17 @@ export async function runTick(
   const account = await venue.getAccount();
   const equity = num(account.equity);
   const cash = num(account.cash);
+  const feesTotal = num(account.fees_total);
   rollUtcDay(state, equity, now);
+  syncDailyFeeBaseline(state, feesTotal);
+  const feesToday = todayFees(state, feesTotal);
+  const pairLocksBlocked = feesToday > DAILY_FEE_GUARD_USD;
+  if (pairLocksBlocked && !state.feeGuardLogged) {
+    log(
+      `daily fee guard: today's fees ${feesToday.toFixed(2)} exceed $${DAILY_FEE_GUARD_USD}; skipping pair-lock entries`,
+    );
+    state.feeGuardLogged = true;
+  }
   if (shouldHaltNewEntries(state.dayStartEquity, equity)) {
     state.dayHalted = true;
   }
@@ -548,7 +559,7 @@ export async function runTick(
   const cashReserve = equity * CASH_BUFFER_MIN;
   let cashLeft = Math.max(0, cash - cashReserve);
 
-  if (!state.dayHalted && slots >= 2) {
+  if (!state.dayHalted && !pairLocksBlocked && slots >= 2) {
     const byBase = new Map<string, { yes?: Instrument; no?: Instrument }>();
     for (const inst of openInstruments) {
       const key = pairKey(inst.symbol);
@@ -637,36 +648,22 @@ export async function runTick(
       if (Number.isFinite(lastBuy) && nowMs - lastBuy < ENTRY_COOLDOWN_MS) continue;
 
       const mins = instrumentMins(candidate.instrument);
-      const takeLimit = aggressiveBuyLimit(candidate.bestAsk, mins.tick);
-      const makerPrice = clampPrice(candidate.bestBid, mins.tick);
-      let price: number | null = null;
-      let take = false;
-      if (takeLimit !== null && canTakeAtLimit(takeLimit)) {
-        const depthQty = askDepthQtyUpTo(candidate.book, takeLimit);
-        if (depthQty >= mins.minQty) {
-          price = takeLimit;
-          take = true;
-        }
-      }
-      if (price === null) price = makerPrice;
-      if (price === null) continue;
+      const price = makerEntryPrice(candidate.bestBid, candidate.bestAsk, mins.tick);
+      if (price === null || !(price < candidate.bestAsk)) continue;
 
-      const depthQty = take
-        ? askDepthQtyUpTo(candidate.book, price)
-        : candidate.book.bestBidSize;
-      const notionalCap = Math.min(
+      const notionalCap = makerEntryNotionalCap({
         remaining,
-        equity * ENTRY_ORDER_EQUITY_FRAC,
-        depthQty * price,
+        equity,
+        bidDepthNotional: candidate.bidDepthNotional,
         cashLeft,
-      );
+      });
       let qty = roundDownToIncrement(notionalCap / price, mins.qtyIncrement);
       const rememberedCap = state.sizeCaps[symbol];
       if (rememberedCap !== undefined) qty = Math.min(qty, rememberedCap);
       if (qty < mins.minQty) continue;
 
       log(
-        `${take ? "take" : "maker"} buy ${symbol} qty=${qty} px=${price} remaining=${remaining.toFixed(2)}`,
+        `maker buy ${symbol} qty=${qty} px=${price} remaining=${remaining.toFixed(2)}`,
       );
       const placed = await placeBuyWithRetry({
         state,

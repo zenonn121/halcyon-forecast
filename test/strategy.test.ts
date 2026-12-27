@@ -14,10 +14,17 @@ import {
   scoreCandidate,
   shouldReplaceProtectiveStop,
   selectStickyCandidates,
-  aggressiveBuyLimit,
-  canTakeAtLimit,
+  makerEntryNotionalCap,
   skipInstrument,
 } from "../src/strategy.js";
+import { takeProfitLimit } from "../src/execution.js";
+import {
+  emptyState,
+  rollUtcDay,
+  syncDailyFeeBaseline,
+  todayFees,
+} from "../src/state.js";
+import { DAILY_FEE_GUARD_USD } from "../src/config.js";
 import type {
   Candidate,
   GammaMarket,
@@ -386,10 +393,60 @@ describe("allocation caps", () => {
 });
 
 describe("entry pricing", () => {
-  it("prices a take limit at min(bestAsk+0.005, 0.9985) and requires 1% net yield", () => {
-    assert.equal(aggressiveBuyLimit(0.943, 0.001), 0.948);
-    assert.equal(canTakeAtLimit(0.948), true);
-    assert.equal(canTakeAtLimit(0.995), false);
+  it("prices maker entries strictly below bestAsk", () => {
+    const wide = makerEntryPrice(0.94, 0.943, 0.001);
+    assert.equal(wide, 0.941);
+    assert.ok(wide !== null && wide < 0.943);
+    const tight = makerEntryPrice(0.94, 0.941, 0.001);
+    assert.equal(tight, 0.94);
+    assert.ok(tight !== null && tight < 0.941);
+  });
+
+  it("caps maker size by remaining, 5% equity, 25% bid depth, and cash", () => {
+    assert.equal(
+      makerEntryNotionalCap({
+        remaining: 12_000,
+        equity: 100_000,
+        bidDepthNotional: 8_000,
+        cashLeft: 80_000,
+      }),
+      2_000,
+    );
+    assert.equal(
+      makerEntryNotionalCap({
+        remaining: 900,
+        equity: 100_000,
+        bidDepthNotional: 40_000,
+        cashLeft: 80_000,
+      }),
+      900,
+    );
+  });
+});
+
+describe("take-profit pricing", () => {
+  it("rests a maker sell at bestAsk - tick when that is above bestBid", () => {
+    assert.equal(takeProfitLimit(0.995, 0.997, 0.001), 0.996);
+  });
+
+  it("rests at bestAsk when bestAsk - tick is not above bestBid", () => {
+    assert.equal(takeProfitLimit(0.995, 0.996, 0.001), 0.996);
+  });
+});
+
+describe("daily fee guard", () => {
+  it("initializes a missing baseline to current fees_total and resets on day rollover", () => {
+    const state = emptyState("abcd1234", "2026-12-27", 100_000);
+    assert.equal(state.dayFeesBaseline, null);
+    syncDailyFeeBaseline(state, 42);
+    assert.equal(state.dayFeesBaseline, 42);
+    assert.equal(todayFees(state, 142), 100);
+    assert.equal(todayFees(state, 143) > DAILY_FEE_GUARD_USD, true);
+    rollUtcDay(state, 100_000, new Date("2026-12-28T00:01:00Z"));
+    assert.equal(state.dayFeesBaseline, null);
+    assert.equal(state.feeGuardLogged, false);
+    syncDailyFeeBaseline(state, 143);
+    assert.equal(todayFees(state, 143), 0);
   });
 });
 

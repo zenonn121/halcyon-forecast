@@ -21,9 +21,7 @@ import {
   SECONDARY_SLEEVE_CAP,
   SINGLE_CONTRACT_CAP,
   SINGLE_CONTRACT_CAP_LOW_P,
-  ENTRY_TAKER_MAX_PRICE,
-  ENTRY_TAKER_MIN_NET_YIELD,
-  ENTRY_TAKER_SLIPPAGE,
+  ENTRY_ORDER_EQUITY_FRAC,
   PROTECTIVE_STOP_QTY_CHANGE,
   STOP_FROM_ENTRY,
   STOP_FROM_PEAK,
@@ -440,20 +438,18 @@ export function shouldReplaceProtectiveStop(args: {
   return Math.abs(args.nextStop - args.existingStop) + 1e-12 >= 0.01;
 }
 
-export function aggressiveBuyLimit(bestAsk: number, tick: number): number | null {
-  return clampPrice(Math.min(bestAsk + ENTRY_TAKER_SLIPPAGE, ENTRY_TAKER_MAX_PRICE), tick);
-}
-
-export function askDepthQtyUpTo(book: OrderBook, limit: number): number {
-  let qty = 0;
-  for (const level of book.asks) {
-    if (level.price <= limit + 1e-12) qty += level.size;
-  }
-  return qty;
-}
-
-export function canTakeAtLimit(limit: number): boolean {
-  return netYieldAfterTakerFee(limit) + 1e-12 >= ENTRY_TAKER_MIN_NET_YIELD;
+export function makerEntryNotionalCap(args: {
+  remaining: number;
+  equity: number;
+  bidDepthNotional: number;
+  cashLeft: number;
+}): number {
+  return Math.min(
+    args.remaining,
+    args.equity * ENTRY_ORDER_EQUITY_FRAC,
+    args.bidDepthNotional * ORDER_BID_DEPTH_FRAC,
+    args.cashLeft,
+  );
 }
 
 export function detectPairLocks(args: {

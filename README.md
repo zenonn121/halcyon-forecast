@@ -29,10 +29,10 @@ Scoring is annualized MPPM with γ = 10, so the left tail dominates. The book is
 
 1. **In-window core.** Prefer contracts whose Polymarket `endDate` is on or before `2027-01-02T23:47:00Z`, so settlement pays cash into equity during the race.
 2. **Secondary sleeve (≤ 15% equity).** Ultra-liquid favourites (`p ≥ 0.90`) that expire within 14 days after the deadline, and only when in-window inventory is already substantial, the spread is tight, and momentum is non-negative.
-3. **One buy per symbol.** If remaining target is at least $500 and the symbol has no resting buy, place one limit. Prefer `min(bestAsk + 0.005, 0.9985)` when net yield after taker fee is at least 1% and ask depth exists; otherwise rest at `bestBid`. Unfilled remainders stay resting. At most one new buy per symbol every 3 minutes.
+3. **Maker-only entries.** If remaining target is at least $500 and the symbol has no resting buy, rest one GTC bid at `makerEntryPrice(bestBid, bestAsk, tick)`, always strictly below `bestAsk`. Size is `min(remaining, 5% equity, 25% of 2-cent bid depth, cash left)`. Unfilled remainders stay resting. At most one new buy per symbol every 3 minutes. Maker fills pay $0.
 4. **In-window price band.** `0.82 ≤ p_maker ≤ 0.9985`. Rank by expected carry per day with a risk penalty so 0.99+ contracts do not crowd out better yield.
-5. **Pair-lock.** If `yesAsk + noAsk + taker fees < 0.996` with matching depth, buy equal YES and NO size and lock the spread.
-6. **Take-profit recycle.** If `bestBid ≥ 0.995` with more than 48 hours left, sell and redeploy into higher-yielding short-dated names.
+5. **Pair-lock.** If `yesAsk + noAsk + taker fees < 0.996` with matching depth, buy equal YES and NO size and lock the spread. If today's `fees_total` increase exceeds $100, pair-lock entries are skipped for the rest of the UTC day.
+6. **Take-profit recycle.** If `bestBid ≥ 0.995` with more than 48 hours left, rest a maker sell at `bestAsk - tick` when that is above `bestBid`, otherwise at `bestAsk`. Only stop-loss, resolution, and `close_only` exits may cross the spread.
 7. **No cancel/repost taker loop.** Entry orders are left resting unless the invalid-candidate, behind-bid, cap-breach, or halt/exit rules apply.
 
 ## Risk controls
@@ -51,6 +51,7 @@ Scoring is annualized MPPM with γ = 10, so the left tail dominates. The book is
 - Resting buys are not cancelled just because a symbol is absent from this tick's new-order list. Cancel only if the symbol is not a valid candidate for 3 consecutive ticks, the order is more than 3 ticks behind `bestBid` for at least 2 ticks, held+resting exposure exceeds the cap by more than 10%, or a risk halt/exit is active. Never cancel the bind order (`client_order_id` starting with `mf1:`).
 - Previously targeted symbols stay unless a replacement scores at least 30% higher.
 - Every cancel is logged with its reason. Legacy `restStartedAt` values are ignored.
+- Daily fee guard: persist a UTC-day baseline of `GET /v1/account` `fees_total`. If today's fees exceed $100, skip pair-lock entries for the rest of the day and log it once. Maker entries and all exits continue.
 
 ## Setup
 

@@ -58,6 +58,7 @@ function book(tokenId: string, bid: number, ask: number): OrderBook {
 class FakeVenue implements Venue {
   cash = 100_000;
   equity = 100_000;
+  feesTotal = 0;
   instruments: Instrument[];
   markets: MarketInfo[];
   books = new Map<string, OrderBook>();
@@ -108,6 +109,7 @@ class FakeVenue implements Venue {
       long_market_value: "0",
       starting_cash: "100000",
       as_of: "2026-12-27T00:00:00Z",
+      fees_total: String(this.feesTotal),
     };
   }
 
@@ -224,6 +226,10 @@ describe("multi-tick resting stability", () => {
     const firstExposure = venue.restingBuyNotional();
     assert.ok(firstPlaces > 0);
     assert.ok(firstExposure > 0);
+    for (const order of await venue.listOpenOrders()) {
+      if (order.side !== "buy") continue;
+      assert.ok(Number(order.limit_price) < 0.943);
+    }
 
     for (let i = 1; i <= 20; i += 1) {
       await runTick(state, false, venue, new Date(start.getTime() + i * 45_000));
@@ -244,6 +250,87 @@ describe("multi-tick resting stability", () => {
     }
     for (const notional of bySymbol.values()) {
       assert.ok(notional <= 25_000 * 1.1 + 1e-6);
+    }
+  });
+});
+
+function pairInstrument(symbol: string, side: "yes" | "no"): Instrument {
+  return {
+    ...instrument(symbol, "evt_lock"),
+    outcome_side: side,
+  };
+}
+
+class PairVenue extends FakeVenue {
+  constructor() {
+    super();
+    this.instruments = [
+      pairInstrument("LOCK_YES.POLYMARKET", "yes"),
+      pairInstrument("LOCK_NO.POLYMARKET", "no"),
+    ];
+    this.markets = this.instruments.map((inst) => ({
+      symbol: inst.symbol,
+      question: "Will lock resolve yes?",
+      outcome: inst.outcome_side === "no" ? "No" : "Yes",
+      url: "https://polymarket.com/market/lock-market",
+    }));
+    this.gamma.clear();
+    this.books.clear();
+    this.gamma.set("lock-market", {
+      slug: "lock-market",
+      question: "Will lock resolve yes?",
+      endDate: "2027-01-01T00:00:00Z",
+      clobTokenIds: ["lock-yes", "lock-no"],
+      outcomes: ["Yes", "No"],
+      tickSize: 0.001,
+      minOrderSize: 5,
+      negRisk: false,
+      active: true,
+      closed: false,
+    });
+    this.books.set("lock-yes", book("lock-yes", 0.47, 0.48));
+    this.books.set("lock-no", book("lock-no", 0.47, 0.48));
+  }
+}
+
+describe("daily fee guard", () => {
+  it("skips pair-lock entries after today's fees exceed $100 and still allows maker entries", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "halcyon-fee-"));
+    process.env.STATE_PATH = join(dir, "state.json");
+    const venue = new PairVenue();
+    const state = emptyState("abcd1234", "2026-12-27", 100_000);
+    const start = new Date("2026-12-27T08:00:00Z");
+
+    await runTick(state, false, venue, start);
+    const pairPlaces = venue.places;
+    assert.ok(pairPlaces >= 2);
+    assert.equal(state.dayFeesBaseline, 0);
+
+    for (const order of [...venue.orders]) {
+      if (order.side === "buy") await venue.cancelOrder(order.id);
+    }
+    venue.feesTotal = 101;
+    const placesBeforeGuard = venue.places;
+    await runTick(state, false, venue, new Date(start.getTime() + 45_000));
+    assert.equal(venue.places, placesBeforeGuard);
+    assert.equal(state.feeGuardLogged, true);
+
+    const makerVenue = new FakeVenue();
+    const makerState = emptyState("abcd1234", "2026-12-27", 100_000);
+    makerVenue.feesTotal = 0;
+    await runTick(makerState, false, makerVenue, start);
+    assert.ok(makerVenue.places > 0);
+    for (const order of [...makerVenue.orders]) {
+      if (order.side === "buy") await makerVenue.cancelOrder(order.id);
+    }
+    makerVenue.feesTotal = 150;
+    const makerPlacesBefore = makerVenue.places;
+    await runTick(makerState, false, makerVenue, new Date(start.getTime() + 3 * 60_000 + 1_000));
+    assert.ok(makerVenue.places > makerPlacesBefore);
+    assert.equal(makerState.feeGuardLogged, true);
+    for (const order of await makerVenue.listOpenOrders()) {
+      if (order.side !== "buy") continue;
+      assert.ok(Number(order.limit_price) < 0.943);
     }
   });
 });
