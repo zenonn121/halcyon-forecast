@@ -251,7 +251,7 @@ describe("pair-lock arbitrage detection", () => {
   });
 });
 
-describe("tail-risk stops and close_only exits", () => {
+describe("tail-risk stops and close_only holds", () => {
   const position: Position = {
     symbol: "FAV_YES.POLYMARKET",
     asset_class: "prediction",
@@ -260,16 +260,25 @@ describe("tail-risk stops and close_only exits", () => {
     resolution_status: "open",
   };
 
-  it("exits immediately when the market is close_only", () => {
-    const signal = evaluateExit({
+  it("holds a close_only position unless a normal stop, take-profit, or resolution rule fires", () => {
+    const held = evaluateExit({
       position,
-      instrument: instrument(position.symbol, { close_only: true }),
+      instrument: instrument(position.symbol, { close_only: true, tradable: false }),
       book: book({ bestBid: 0.93, bestAsk: 0.94 }),
       track: { avgEntryPrice: 0.94, peakBid: 0.95, openedAt: "2026-12-27T00:00:00Z", lastBid: 0.93 },
       hoursToExpiry: 72,
       dayGuard: false,
     });
-    assert.equal(signal?.reason, "close_only");
+    assert.equal(held, null);
+    const stopped = evaluateExit({
+      position,
+      instrument: instrument(position.symbol, { close_only: true, tradable: false }),
+      book: book({ bestBid: 0.89, bestAsk: 0.90 }),
+      track: { avgEntryPrice: 0.94, peakBid: 0.95, openedAt: "2026-12-27T00:00:00Z", lastBid: 0.89 },
+      hoursToExpiry: 72,
+      dayGuard: false,
+    });
+    assert.equal(stopped?.reason, "drawdown_entry");
   });
 
   it("exits when resolution_status is no longer open", () => {
