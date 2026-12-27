@@ -22,6 +22,8 @@ export function emptyState(commit8: string, utcDay: string, equity: number): Bot
     targeted: {},
     invalidCandidateTicks: {},
     behindTicks: {},
+    lastBuyAt: {},
+    lastStopReplaceAt: {},
   };
 }
 
@@ -56,6 +58,8 @@ export function loadState(path = STATE_PATH): BotState | null {
       targeted: parsed.targeted ?? {},
       invalidCandidateTicks: parsed.invalidCandidateTicks ?? {},
       behindTicks: parsed.behindTicks ?? {},
+      lastBuyAt: parsed.lastBuyAt ?? {},
+      lastStopReplaceAt: parsed.lastStopReplaceAt ?? {},
     };
   } catch {
     return null;

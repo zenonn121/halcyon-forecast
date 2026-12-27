@@ -14,6 +14,8 @@ import {
   scoreCandidate,
   shouldReplaceProtectiveStop,
   selectStickyCandidates,
+  aggressiveBuyLimit,
+  canTakeAtLimit,
   skipInstrument,
 } from "../src/strategy.js";
 import type {
@@ -383,6 +385,14 @@ describe("allocation caps", () => {
   });
 });
 
+describe("entry pricing", () => {
+  it("prices a take limit at min(bestAsk+0.005, 0.9985) and requires 1% net yield", () => {
+    assert.equal(aggressiveBuyLimit(0.943, 0.001), 0.948);
+    assert.equal(canTakeAtLimit(0.948), true);
+    assert.equal(canTakeAtLimit(0.995), false);
+  });
+});
+
 describe("sticky targets", () => {
   it("keeps a previous target unless a replacement scores at least 30% higher", () => {
     const prev = candidate({
@@ -419,12 +429,12 @@ describe("protective stops", () => {
     assert.equal(protectiveStopLevel(0.94, 0.94, 0.001), 0.895);
   });
 
-  it("replaces a stop only when qty changes by more than 10% or the level moves by 1 cent", () => {
+  it("replaces a stop only when qty changes by more than 25% or the level moves by 1 cent", () => {
     assert.equal(
       shouldReplaceProtectiveStop({
         existingQty: 100,
         existingStop: 0.895,
-        nextQty: 105,
+        nextQty: 120,
         nextStop: 0.895,
       }),
       false,
@@ -433,7 +443,7 @@ describe("protective stops", () => {
       shouldReplaceProtectiveStop({
         existingQty: 100,
         existingStop: 0.895,
-        nextQty: 120,
+        nextQty: 130,
         nextStop: 0.895,
       }),
       true,

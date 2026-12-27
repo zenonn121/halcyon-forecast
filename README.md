@@ -29,11 +29,11 @@ Scoring is annualized MPPM with γ = 10, so the left tail dominates. The book is
 
 1. **In-window core.** Prefer contracts whose Polymarket `endDate` is on or before `2027-01-02T23:47:00Z`, so settlement pays cash into equity during the race.
 2. **Secondary sleeve (≤ 15% equity).** Ultra-liquid favourites (`p ≥ 0.90`) that expire within 14 days after the deadline, and only when in-window inventory is already substantial, the spread is tight, and momentum is non-negative.
-3. **Maker-first ladder.** Rest GTC bids at the maker price, at `bestBid`, and one tick below, always strictly below `bestAsk`. Maker fills pay $0; taker fee is `0.05 * qty * p * (1 - p)`. Partial fills are topped up toward the target.
+3. **One buy per symbol.** If remaining target is at least $500 and the symbol has no resting buy, place one limit. Prefer `min(bestAsk + 0.005, 0.9985)` when net yield after taker fee is at least 1% and ask depth exists; otherwise rest at `bestBid`. Unfilled remainders stay resting. At most one new buy per symbol every 3 minutes.
 4. **In-window price band.** `0.82 ≤ p_maker ≤ 0.9985`. Rank by expected carry per day with a risk penalty so 0.99+ contracts do not crowd out better yield.
 5. **Pair-lock.** If `yesAsk + noAsk + taker fees < 0.996` with matching depth, buy equal YES and NO size and lock the spread.
 6. **Take-profit recycle.** If `bestBid ≥ 0.995` with more than 48 hours left, sell and redeploy into higher-yielding short-dated names.
-7. **Taker fallback.** If the top-ranked in-window name has not built half its target after about 20 minutes of resting, spread ≤ 0.01, and net yield after taker fee ≥ 1.5%, buy a tranche with a marketable limit at `bestAsk`.
+7. **No cancel/repost taker loop.** Entry orders are left resting unless the invalid-candidate, behind-bid, cap-breach, or halt/exit rules apply.
 
 ## Risk controls
 
@@ -43,14 +43,14 @@ Scoring is annualized MPPM with γ = 10, so the left tail dominates. The book is
 - Single contract ≤ 12% of equity (8% if `0.82 ≤ p < 0.90`). The single highest-ranked liquid in-window contract may go to 25% when its 2-cent bid depth is at least $20,000. Correlation cluster ≤ 30%. Target about 80% deployed and keep at least 15% cash.
 - Target allocations are computed from held positions. Resting buys are subtracted only when deciding how much more to order.
 - Held positions plus resting buy orders still count toward caps when checking over-exposure.
-- At most 80 open orders (venue cap 200). Multiple laddered buys per symbol are allowed.
+- At most 80 open orders (venue cap 200). A symbol may have at most one resting buy.
 - Skip `close_only`, `tradable: false`, non-open resolution, 2-cent bid depth < $1,000, or spread > 0.04. Ask depth is ignored for entry filtering.
 - Immediate exit on proposed/disputed/`close_only`, a 4.5¢ drop from entry, or a 5.5¢ drop from peak. After a stop-out, that symbol is not re-entered for the rest of the UTC day.
-- For each held position worth at least $500, keep one resting GTC `stop` sell (`position_effect: close`) at the higher of `avgEntry - 0.045` and `peak - 0.055`. Replace it only when qty changes by more than 10% or the level moves by at least 1¢. Protective stops do not count as resting buys or block entries, and they are cancelled before any other exit on that symbol. If the venue rejects stop orders, the bot logs once and continues.
+- For each held position worth at least $500, keep one resting GTC `stop` sell (`position_effect: close`) at the higher of `avgEntry - 0.045` and `peak - 0.055`. Replace it only when qty changes by more than 25% or the level moves by at least 1¢, and at most once per 5 minutes per symbol. Protective stops do not count as resting buys or block entries, and they are cancelled before any other exit on that symbol. If the venue rejects stop orders, the bot logs once and continues.
 - UTC-day equity drop of 2.5% halts new entries and tightens stops to 3.0¢.
 - Resting buys are not cancelled just because a symbol is absent from this tick's new-order list. Cancel only if the symbol is not a valid candidate for 3 consecutive ticks, the order is more than 3 ticks behind `bestBid` for at least 2 ticks, held+resting exposure exceeds the cap by more than 10%, or a risk halt/exit is active. Never cancel the bind order (`client_order_id` starting with `mf1:`).
 - Previously targeted symbols stay unless a replacement scores at least 30% higher.
-- If a targeted symbol has built less than half its target after 10 minutes, spread ≤ 0.01, and net yield after taker fee ≥ 1.5%, cancel that symbol's resting buys and cross with a marketable limit of up to 5% of equity.
+- Every cancel is logged with its reason. Legacy `restStartedAt` values are ignored.
 
 ## Setup
 
