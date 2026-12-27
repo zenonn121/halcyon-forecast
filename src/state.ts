@@ -26,6 +26,8 @@ export function emptyState(commit8: string, utcDay: string, equity: number): Bot
     lastStopReplaceAt: {},
     dayFeesBaseline: null,
     feeGuardLogged: false,
+    stopFailCount: {},
+    stopFailAt: {},
   };
 }
 
@@ -56,7 +58,7 @@ export function loadState(path = STATE_PATH): BotState | null {
       sizeCaps: parsed.sizeCaps ?? {},
       restStartedAt: parsed.restStartedAt ?? {},
       protectiveStops: parsed.protectiveStops ?? {},
-      stopOrdersUnsupported: Boolean(parsed.stopOrdersUnsupported),
+      stopOrdersUnsupported: false,
       targeted: parsed.targeted ?? {},
       invalidCandidateTicks: parsed.invalidCandidateTicks ?? {},
       behindTicks: parsed.behindTicks ?? {},
@@ -67,6 +69,8 @@ export function loadState(path = STATE_PATH): BotState | null {
           ? parsed.dayFeesBaseline
           : null,
       feeGuardLogged: Boolean(parsed.feeGuardLogged),
+      stopFailCount: parsed.stopFailCount ?? {},
+      stopFailAt: parsed.stopFailAt ?? {},
     };
   } catch {
     return null;

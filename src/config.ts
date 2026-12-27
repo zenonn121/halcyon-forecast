@@ -61,6 +61,8 @@ export const ENTRY_MIN_REMAINING_USD = 500;
 export const ENTRY_COOLDOWN_MS = 3 * 60 * 1000;
 export const ENTRY_ORDER_EQUITY_FRAC = 0.05;
 export const STOP_REPLACE_COOLDOWN_MS = 5 * 60 * 1000;
+export const STOP_FAIL_BACKOFF_AFTER = 3;
+export const STOP_FAIL_BACKOFF_MS = 5 * 60 * 1000;
 export const DAILY_FEE_GUARD_USD = 100;
 
 export const STOP_FROM_ENTRY = 0.045;

@@ -70,6 +70,9 @@ class FakeVenue implements Venue {
   cancels = 0;
   places = 0;
   refuseNextExit = false;
+  keepCancelledPending = false;
+  refuseStopsFor = new Set<string>();
+  pendingSellSymbols = new Set<string>();
   private seq = 1;
 
   constructor() {
@@ -145,6 +148,13 @@ class FakeVenue implements Venue {
       this.refuseNextExit = false;
       throw new HttpError(422, JSON.stringify({ error: "order_refused", details: { reason: "close_only" } }), null);
     }
+    if (
+      order.side === "sell" &&
+      ((this.refuseStopsFor.has(order.symbol) && order.type === "stop") ||
+        (this.keepCancelledPending && this.pendingSellSymbols.has(order.symbol)))
+    ) {
+      throw new HttpError(422, JSON.stringify({ error: "order_refused", details: { reason: "close_only" } }), null);
+    }
     this.places += 1;
     const qty = Number(order.qty ?? 0);
     const limit = Number(order.limit_price ?? 0);
@@ -194,6 +204,13 @@ class FakeVenue implements Venue {
     if (!order) return;
     order.status = "cancelled";
     this.cancels += 1;
+    if (this.keepCancelledPending && order.side === "sell") {
+      this.pendingSellSymbols.add(order.symbol);
+    }
+  }
+
+  releasePending(): void {
+    this.pendingSellSymbols.clear();
   }
 
   async getGammaMarket(slug: string): Promise<GammaMarket | null> {
@@ -459,8 +476,11 @@ describe("close_only holds and hard exits", () => {
     };
 
     await runTick(state, false, venue, new Date("2026-12-27T08:00:00Z"));
+    const afterCancel = await venue.listOpenOrders();
+    assert.equal(afterCancel.some((o) => o.id === "ord_legacy_exit"), false);
+    assert.equal(afterCancel.some((o) => o.side === "sell" && o.type === "stop" && o.symbol === symbol), false);
+    await runTick(state, false, venue, new Date("2026-12-27T08:00:45Z"));
     const open = await venue.listOpenOrders();
-    assert.equal(open.some((o) => o.id === "ord_legacy_exit"), false);
     assert.equal(open.some((o) => o.side === "sell" && o.type === "stop" && o.symbol === symbol), true);
   });
 
@@ -512,5 +532,121 @@ describe("close_only holds and hard exits", () => {
     await runTick(state, false, venue, new Date("2026-12-27T08:00:45Z"));
     const sells = (await venue.listOpenOrders()).filter((o) => o.side === "sell" && o.type === "limit");
     assert.equal(sells.length, 1);
+  });
+});
+
+describe("protective stop pending qty", () => {
+  it("does not place a stop on the same tick a close_only sell is cancelled, even if pending qty remains", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "halcyon-pending-"));
+    process.env.STATE_PATH = join(dir, "state.json");
+    const venue = new FakeVenue();
+    venue.keepCancelledPending = true;
+    const closeSymbol = "FAV_A_YES.POLYMARKET";
+    const otherSymbol = "FAV_B_YES.POLYMARKET";
+    holdOnly(venue, closeSymbol, { close_only: true, tradable: false });
+    venue.positions = [
+      { symbol: closeSymbol, asset_class: "prediction", qty: "5000", avg_cost: "0.94" },
+      { symbol: otherSymbol, asset_class: "prediction", qty: "5000", avg_cost: "0.94" },
+    ];
+    venue.orders.push({
+      id: "ord_legacy_exit",
+      client_order_id: "mf1.abcd1234.9",
+      symbol: closeSymbol,
+      asset_class: "prediction",
+      side: "sell",
+      type: "limit",
+      time_in_force: "gtc",
+      status: "accepted",
+      qty: "5000",
+      filled_qty: "0",
+      limit_price: "0.94",
+      accepted_at: "2026-12-27T07:00:00Z",
+      updated_at: "2026-12-27T07:00:00Z",
+    });
+    const state = emptyState("abcd1234", "2026-12-27", 100_000);
+    state.stopOrdersUnsupported = true;
+    state.resting.ord_legacy_exit = {
+      orderId: "ord_legacy_exit",
+      clientOrderId: "mf1.abcd1234.9",
+      symbol: closeSymbol,
+      limitPrice: 0.94,
+      placedAt: "2026-12-27T07:00:00Z",
+      requoteCycles: 0,
+      intent: "exit",
+    };
+
+    await runTick(state, false, venue, new Date("2026-12-27T08:00:00Z"));
+    assert.equal(state.stopOrdersUnsupported, false);
+    const first = await venue.listOpenOrders();
+    assert.equal(first.some((o) => o.id === "ord_legacy_exit"), false);
+    assert.equal(first.some((o) => o.symbol === closeSymbol && o.type === "stop"), false);
+    assert.equal(first.some((o) => o.symbol === otherSymbol && o.type === "stop"), true);
+
+    venue.releasePending();
+    await runTick(state, false, venue, new Date("2026-12-27T08:00:45Z"));
+    const second = await venue.listOpenOrders();
+    assert.equal(second.some((o) => o.symbol === closeSymbol && o.type === "stop"), true);
+  });
+
+  it("defers a close_only exit sell until the next tick after cancelling its protective stop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "halcyon-close-exit-"));
+    process.env.STATE_PATH = join(dir, "state.json");
+    const venue = new FakeVenue();
+    venue.keepCancelledPending = true;
+    const symbol = "FAV_A_YES.POLYMARKET";
+    holdOnly(venue, symbol, { close_only: true, tradable: false });
+    const token = `${symbol.toLowerCase()}-yes`;
+    venue.books.set(token, book(token, 0.89, 0.90));
+    venue.positions = [{ symbol, asset_class: "prediction", qty: "5000", avg_cost: "0.94" }];
+    venue.orders.push({
+      id: "ord_stop",
+      client_order_id: "mf1.abcd1234.3",
+      symbol,
+      asset_class: "prediction",
+      side: "sell",
+      type: "stop",
+      time_in_force: "gtc",
+      status: "accepted",
+      qty: "5000",
+      filled_qty: "0",
+      stop_price: "0.895",
+      accepted_at: "2026-12-27T07:00:00Z",
+      updated_at: "2026-12-27T07:00:00Z",
+    });
+    const state = emptyState("abcd1234", "2026-12-27", 100_000);
+
+    await runTick(state, false, venue, new Date("2026-12-27T08:00:00Z"));
+    const first = await venue.listOpenOrders();
+    assert.equal(first.some((o) => o.id === "ord_stop"), false);
+    assert.equal(first.some((o) => o.symbol === symbol && o.type === "limit" && o.side === "sell"), false);
+
+    venue.releasePending();
+    await runTick(state, false, venue, new Date("2026-12-27T08:00:45Z"));
+    const second = await venue.listOpenOrders();
+    assert.equal(second.some((o) => o.symbol === symbol && o.type === "limit" && o.side === "sell"), true);
+  });
+
+  it("backs off a symbol after 3 consecutive stop placement failures", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "halcyon-backoff-"));
+    process.env.STATE_PATH = join(dir, "state.json");
+    const venue = new FakeVenue();
+    const symbol = "FAV_A_YES.POLYMARKET";
+    venue.instruments = venue.instruments.filter((item) => item.symbol === symbol);
+    venue.markets = venue.markets.filter((item) => item.symbol === symbol);
+    venue.positions = [{ symbol, asset_class: "prediction", qty: "5000", avg_cost: "0.94" }];
+    venue.refuseStopsFor.add(symbol);
+    const state = emptyState("abcd1234", "2026-12-27", 100_000);
+    const start = new Date("2026-12-27T08:00:00Z");
+
+    for (let i = 0; i < 3; i += 1) {
+      await runTick(state, false, venue, new Date(start.getTime() + i * 45_000));
+    }
+    assert.equal(state.stopFailCount[symbol], 3);
+    const placesAfterFails = venue.places;
+    await runTick(state, false, venue, new Date(start.getTime() + 3 * 45_000));
+    assert.equal(venue.places, placesAfterFails);
+    venue.refuseStopsFor.delete(symbol);
+    await runTick(state, false, venue, new Date(start.getTime() + 3 * 45_000 + 5 * 60_000));
+    assert.equal((await venue.listOpenOrders()).some((o) => o.symbol === symbol && o.type === "stop"), true);
   });
 });

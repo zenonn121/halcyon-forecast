@@ -12,6 +12,8 @@ import {
   REQUOTE_BEHIND_TICKS,
   REQUOTE_TICKS_BEHIND,
   STICKY_REPLACE_RATIO,
+  STOP_FAIL_BACKOFF_AFTER,
+  STOP_FAIL_BACKOFF_MS,
   STOP_REPLACE_COOLDOWN_MS,
   TAKE_PROFIT_REPLACE_MS,
   TAKE_PROFIT_REPLACE_TICKS,
@@ -245,6 +247,8 @@ async function cancelOrderAndForget(
   cancelledIds: Set<string>,
   venue: Venue,
   reason: string,
+  cancelledSellSymbols?: Set<string>,
+  cancelledStopSymbols?: Set<string>,
 ): Promise<void> {
   if (isBindClientOrderId(order.client_order_id)) {
     log(`refusing to cancel bind order ${order.id}`);
@@ -255,6 +259,8 @@ async function cancelOrderAndForget(
   if (!cancelled) return;
   forgetResting(state, order.id);
   cancelledIds.add(order.id);
+  if (order.side === "sell") cancelledSellSymbols?.add(order.symbol);
+  if (isProtectiveStopOrder(order)) cancelledStopSymbols?.add(order.symbol);
 }
 
 function liveOrders(orders: VenueOrder[], cancelledIds: Set<string>): VenueOrder[] {
@@ -448,7 +454,10 @@ export async function runTick(
     );
   }
 
+  state.stopOrdersUnsupported = false;
   const cancelledIds = new Set<string>();
+  const cancelledSellSymbols = new Set<string>();
+  const cancelledStopSymbols = new Set<string>();
   const liveOrderIds = new Set(openOrders.map((o) => o.id));
   for (const orderId of Object.keys(state.resting)) {
     if (orderId.startsWith("cycle:")) continue;
@@ -485,8 +494,12 @@ export async function runTick(
 
     const symbolOrders = openOrders.filter((order) => order.symbol === position.symbol);
     for (const order of symbolOrders.filter((o) => isProtectiveStopOrder(o))) {
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}:stop`);
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}:stop`, cancelledSellSymbols, cancelledStopSymbols);
       delete state.protectiveStops[position.symbol];
+    }
+    if (isCloseableInstrument(instrument) && cancelledStopSymbols.has(position.symbol)) {
+      log(`exit ${position.symbol} deferred: protective stop cancelled this tick`);
+      continue;
     }
 
     const mins = instrumentMins(instrument);
@@ -502,7 +515,7 @@ export async function runTick(
       for (const order of symbolOrders.filter(
         (o) => !isProtectiveStopOrder(o) && !isRestingTakeProfitSell(o, state),
       )) {
-        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
+        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`, cancelledSellSymbols, cancelledStopSymbols);
       }
       const restingTakeProfits = symbolOrders.filter(
         (o) => isRestingTakeProfitSell(o, state) && !cancelledIds.has(o.id),
@@ -518,7 +531,7 @@ export async function runTick(
           ticksAway > TAKE_PROFIT_REPLACE_TICKS + 1e-12 && restedMs >= TAKE_PROFIT_REPLACE_MS;
         if (!replaceForPrice) {
           for (const extra of restingTakeProfits.filter((o) => o.id !== matching.id)) {
-            await cancelOrderAndForget(state, extra, dryRun, cancelledIds, venue, "take_profit_duplicate");
+            await cancelOrderAndForget(state, extra, dryRun, cancelledIds, venue, "take_profit_duplicate", cancelledSellSymbols, cancelledStopSymbols);
           }
           if (!state.resting[matching.id]) {
             rememberResting(state, {
@@ -542,13 +555,15 @@ export async function runTick(
           cancelledIds,
           venue,
           matching ? "take_profit_replace" : "take_profit_qty",
+          cancelledSellSymbols,
+          cancelledStopSymbols,
         );
       }
     } else {
       for (const order of symbolOrders.filter(
         (o) => !isProtectiveStopOrder(o) && !isRestingHardExitSell(o, state, true),
       )) {
-        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
+        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`, cancelledSellSymbols, cancelledStopSymbols);
       }
       const restingExits = symbolOrders.filter(
         (o) => isRestingHardExitSell(o, state, true) && !cancelledIds.has(o.id),
@@ -561,7 +576,7 @@ export async function runTick(
       });
       if (matching) {
         for (const extra of restingExits.filter((o) => o.id !== matching.id)) {
-          await cancelOrderAndForget(state, extra, dryRun, cancelledIds, venue, "exit_duplicate");
+          await cancelOrderAndForget(state, extra, dryRun, cancelledIds, venue, "exit_duplicate", cancelledSellSymbols, cancelledStopSymbols);
         }
         if (!state.resting[matching.id]) {
           rememberResting(state, {
@@ -585,6 +600,8 @@ export async function runTick(
           cancelledIds,
           venue,
           "exit_replace",
+          cancelledSellSymbols,
+          cancelledStopSymbols,
         );
         cancelledExitIds.push(order.id);
       }
@@ -639,11 +656,11 @@ export async function runTick(
     if (cancelledIds.has(order.id)) continue;
     if (exiting.has(order.symbol)) continue;
     if (isRestingTakeProfitSell(order, state)) {
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, "take_profit_cleared");
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, "take_profit_cleared", cancelledSellSymbols, cancelledStopSymbols);
       continue;
     }
     if (isRestingHardExitSell(order, state)) {
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, "exit_cleared");
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, "exit_cleared", cancelledSellSymbols, cancelledStopSymbols);
     }
   }
 
@@ -750,7 +767,7 @@ export async function runTick(
           : behindCount >= REQUOTE_BEHIND_TICKS
             ? "behind_bid"
             : "cap_breach";
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, reason);
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, reason, cancelledSellSymbols, cancelledStopSymbols);
       delete state.behindTicks[order.id];
     }
   }
@@ -901,6 +918,8 @@ export async function runTick(
     exiting,
     dryRun,
     cancelledIds,
+    cancelledSellSymbols,
+    cancelledStopSymbols,
     nowIso: now.toISOString(),
     venue,
   });
@@ -921,6 +940,8 @@ async function maintainProtectiveStops(args: {
   exiting: Set<string>;
   dryRun: boolean;
   cancelledIds: Set<string>;
+  cancelledSellSymbols: Set<string>;
+  cancelledStopSymbols: Set<string>;
   nowIso: string;
   venue: Venue;
 }): Promise<void> {
@@ -931,16 +952,30 @@ async function maintainProtectiveStops(args: {
     if (held.has(symbol) && !args.exiting.has(symbol)) continue;
     const live = args.working.find((o) => o.id === track.orderId);
     if (live) {
-      await cancelOrderAndForget(args.state, live, args.dryRun, args.cancelledIds, args.venue, "stop_orphan");
+      await cancelOrderAndForget(args.state, live, args.dryRun, args.cancelledIds, args.venue, "stop_orphan", args.cancelledSellSymbols, args.cancelledStopSymbols);
     }
     delete args.state.protectiveStops[symbol];
   }
 
-  if (args.state.stopOrdersUnsupported) return;
+  args.state.stopOrdersUnsupported = false;
 
   for (const position of args.positions) {
     const qty = num(position.qty);
     if (!(qty > 0) || args.exiting.has(position.symbol)) continue;
+    if (args.cancelledSellSymbols.has(position.symbol) || args.cancelledStopSymbols.has(position.symbol)) {
+      log(`protective stop ${position.symbol} deferred: sell or stop cancelled this tick`);
+      continue;
+    }
+    const failCount = args.state.stopFailCount[position.symbol] ?? 0;
+    const lastFail = Date.parse(args.state.stopFailAt[position.symbol] ?? "");
+    if (
+      failCount >= STOP_FAIL_BACKOFF_AFTER &&
+      Number.isFinite(lastFail) &&
+      Date.parse(args.nowIso) - lastFail < STOP_FAIL_BACKOFF_MS
+    ) {
+      log(`protective stop ${position.symbol} backing off after ${failCount} failures`);
+      continue;
+    }
     const book = bookForSymbol(position.symbol, args.tokenBySymbol, args.books);
     const mark = book?.bestBid ?? num(position.mark_price, num(position.avg_cost));
     const value = qty * mark;
@@ -952,7 +987,7 @@ async function maintainProtectiveStops(args: {
     );
     if (value + 1e-9 < PROTECTIVE_STOP_MIN_VALUE) {
       if (existingLive) {
-        await cancelOrderAndForget(args.state, existingLive, args.dryRun, args.cancelledIds, args.venue, "stop_below_min_value");
+        await cancelOrderAndForget(args.state, existingLive, args.dryRun, args.cancelledIds, args.venue, "stop_below_min_value", args.cancelledSellSymbols, args.cancelledStopSymbols);
       }
       delete args.state.protectiveStops[position.symbol];
       continue;
@@ -1011,8 +1046,12 @@ async function maintainProtectiveStops(args: {
         args.cancelledIds,
         args.venue,
         "stop_replace",
+        args.cancelledSellSymbols,
+        args.cancelledStopSymbols,
       );
       delete args.state.protectiveStops[position.symbol];
+      log(`protective stop ${position.symbol} replace deferred to next tick`);
+      continue;
     }
 
     try {
@@ -1043,12 +1082,15 @@ async function maintainProtectiveStops(args: {
           stopPrice,
           lastReplacedAt: args.nowIso,
         };
+        delete args.state.stopFailCount[position.symbol];
+        delete args.state.stopFailAt[position.symbol];
       }
     } catch (error) {
-      args.state.stopOrdersUnsupported = true;
       const detail = error instanceof Error ? error.message : String(error);
-      log(`protective stop orders rejected; continuing without them: ${detail}`);
-      return;
+      const fails = (args.state.stopFailCount[position.symbol] ?? 0) + 1;
+      args.state.stopFailCount[position.symbol] = fails;
+      args.state.stopFailAt[position.symbol] = args.nowIso;
+      log(`protective stop ${position.symbol} rejected; skipping this symbol this tick: ${detail}`);
     }
   }
 }
