@@ -4,16 +4,15 @@ import {
   POLL_INTERVAL_MS,
   PROTECTIVE_STOP_MIN_VALUE,
   STATE_PATH,
+  ENTRY_COOLDOWN_MS,
+  ENTRY_MIN_REMAINING_USD,
+  ENTRY_ORDER_EQUITY_FRAC,
   EXPOSURE_OVER_CAP_FRAC,
   INVALID_CANDIDATE_TICKS,
   REQUOTE_BEHIND_TICKS,
   REQUOTE_TICKS_BEHIND,
   STICKY_REPLACE_RATIO,
-  TAKER_FALLBACK_EQUITY_FRAC,
-  TAKER_FALLBACK_HALF_TARGET,
-  TAKER_FALLBACK_NET_YIELD,
-  TAKER_FALLBACK_REST_MS,
-  TAKER_FALLBACK_SPREAD,
+  STOP_REPLACE_COOLDOWN_MS,
   isBindClientOrderId,
   parseArgs,
   predictedApiKey,
@@ -24,13 +23,10 @@ import {
   exitLimitPrice,
   instrumentMins,
   isProtectiveStopOrder,
-  ladderBuyPrices,
   parseSizeRejectMaxQty,
   remainingOpenSlots,
   resolveCommit8,
-  samePrice,
   shouldCancelRestingBuy,
-  sizeBuyQty,
   submitCancel,
   submitOrder,
   takeProfitLimit,
@@ -52,14 +48,15 @@ import {
   utcDayStamp,
 } from "./state.js";
 import {
+  aggressiveBuyLimit,
   allocateCapital,
+  askDepthQtyUpTo,
   buildCandidates,
+  canTakeAtLimit,
   clampPrice,
   contractCapFrac,
   detectPairLocks,
   evaluateExit,
-  makerEntryPrice,
-  netYieldAfterTakerFee,
   orderNotionalCap,
   pairKey,
   protectiveStopLevel,
@@ -227,11 +224,13 @@ async function cancelOrderAndForget(
   dryRun: boolean,
   cancelledIds: Set<string>,
   venue: Venue,
+  reason: string,
 ): Promise<void> {
   if (isBindClientOrderId(order.client_order_id)) {
     log(`refusing to cancel bind order ${order.id}`);
     return;
   }
+  log(`cancel ${order.symbol} ${order.id} reason=${reason}`);
   const cancelled = await submitCancel(order, dryRun, venue);
   if (!cancelled) return;
   forgetResting(state, order.id);
@@ -391,11 +390,11 @@ export async function runTick(
 
     const symbolOrders = openOrders.filter((order) => order.symbol === position.symbol);
     for (const order of symbolOrders.filter((o) => isProtectiveStopOrder(o))) {
-        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue);
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}:stop`);
       delete state.protectiveStops[position.symbol];
     }
     for (const order of symbolOrders.filter((o) => !isProtectiveStopOrder(o))) {
-        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue);
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
     }
 
     const mins = instrumentMins(instrument);
@@ -517,18 +516,28 @@ export async function runTick(
       : 0;
     const cap = equity * capFrac;
     const exposure = (held.get(order.symbol) ?? 0) + (resting.get(order.symbol) ?? 0);
+    const haltOrExit =
+      state.dayHalted || exiting.has(order.symbol) || isStoppedOutToday(state, order.symbol);
+    const invalidTicks = state.invalidCandidateTicks[order.symbol] ?? 0;
+    const behindCount = state.behindTicks[order.id] ?? 0;
     if (
       shouldCancelRestingBuy({
         order,
-        invalidCandidateTicks: state.invalidCandidateTicks[order.symbol] ?? 0,
-        behindTicks: state.behindTicks[order.id] ?? 0,
+        invalidCandidateTicks: invalidTicks,
+        behindTicks: behindCount,
         exposure,
         cap: cap > 0 ? cap : equity,
-        haltOrExit: state.dayHalted || exiting.has(order.symbol) || isStoppedOutToday(state, order.symbol),
+        haltOrExit,
       })
     ) {
-      log(`cancel resting buy ${order.symbol} ${order.id}`);
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue);
+      const reason = haltOrExit
+        ? "halt_or_exit"
+        : invalidTicks >= INVALID_CANDIDATE_TICKS
+          ? "invalid_candidate"
+          : behindCount >= REQUOTE_BEHIND_TICKS
+            ? "behind_bid"
+            : "cap_breach";
+      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, reason);
       delete state.behindTicks[order.id];
     }
   }
@@ -618,117 +627,64 @@ export async function runTick(
       const restingNow = restingBuyNotionals(working);
       const heldNotional = held.get(symbol) ?? 0;
       const restingNotional = restingNow.get(symbol) ?? 0;
-      let room = target.targetNotional - heldNotional - restingNotional;
-      if (room <= candidate.pMaker * 5 && restingNotional <= 0) continue;
+      const remaining = target.targetNotional - heldNotional - restingNotional;
+      const hasRestingBuy = working.some(
+        (o) => o.symbol === symbol && o.side === "buy" && !isBindClientOrderId(o.client_order_id),
+      );
+      if (remaining < ENTRY_MIN_REMAINING_USD || hasRestingBuy) continue;
+
+      const lastBuy = Date.parse(state.lastBuyAt[symbol] ?? "");
+      if (Number.isFinite(lastBuy) && nowMs - lastBuy < ENTRY_COOLDOWN_MS) continue;
+
       const mins = instrumentMins(candidate.instrument);
-      const maker = makerEntryPrice(candidate.bestBid, candidate.bestAsk, mins.tick);
-      if (maker === null) continue;
-
-      if (!state.restStartedAt[symbol]) {
-        state.restStartedAt[symbol] = now.toISOString();
-      }
-      const started = Date.parse(state.restStartedAt[symbol] ?? "");
-      const restedMs = Number.isFinite(started) ? nowMs - started : 0;
-      const filledFrac =
-        target.targetNotional > 0 ? heldNotional / target.targetNotional : 0;
-      const allowTaker =
-        candidate.inWindow &&
-        restedMs >= TAKER_FALLBACK_REST_MS &&
-        filledFrac < TAKER_FALLBACK_HALF_TARGET &&
-        candidate.spread <= TAKER_FALLBACK_SPREAD + 1e-12 &&
-        netYieldAfterTakerFee(candidate.bestAsk) >= TAKER_FALLBACK_NET_YIELD;
-
-      if (allowTaker) {
-        for (const order of working.filter((o) => o.symbol === symbol && o.side === "buy")) {
-          await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue);
+      const takeLimit = aggressiveBuyLimit(candidate.bestAsk, mins.tick);
+      const makerPrice = clampPrice(candidate.bestBid, mins.tick);
+      let price: number | null = null;
+      let take = false;
+      if (takeLimit !== null && canTakeAtLimit(takeLimit)) {
+        const depthQty = askDepthQtyUpTo(candidate.book, takeLimit);
+        if (depthQty >= mins.minQty) {
+          price = takeLimit;
+          take = true;
         }
-        working = dryRun ? liveOrders(working, cancelledIds) : await venue.listOpenOrders();
-        room = Math.min(
-          target.targetNotional - heldNotional,
-          equity * TAKER_FALLBACK_EQUITY_FRAC,
-        );
-      } else if (room <= candidate.pMaker * 5) {
-        continue;
       }
+      if (price === null) price = makerPrice;
+      if (price === null) continue;
 
-      const prices = allowTaker
-        ? [clampPrice(candidate.bestAsk, mins.tick)].filter((p): p is number => p !== null)
-        : ladderBuyPrices(candidate.bestBid, candidate.bestAsk, mins.tick, maker);
+      const depthQty = take
+        ? askDepthQtyUpTo(candidate.book, price)
+        : candidate.book.bestBidSize;
+      const notionalCap = Math.min(
+        remaining,
+        equity * ENTRY_ORDER_EQUITY_FRAC,
+        depthQty * price,
+        cashLeft,
+      );
+      let qty = roundDownToIncrement(notionalCap / price, mins.qtyIncrement);
+      const rememberedCap = state.sizeCaps[symbol];
+      if (rememberedCap !== undefined) qty = Math.min(qty, rememberedCap);
+      if (qty < mins.minQty) continue;
 
-      const existingBuys = working.filter((o) => o.symbol === symbol && o.side === "buy");
-
-      for (const price of prices) {
-        if (slots <= 0 || room <= candidate.pMaker * 5) break;
-        const already = existingBuys.some((o) =>
-          samePrice(num(o.limit_price), price, mins.tick),
-        );
-        if (already && !allowTaker) continue;
-
-        const sizeArgs: {
-          equity: number;
-          cash: number;
-          price: number;
-          targetNotional: number;
-          bidDepthNotional: number;
-          minQty: number;
-          qtyIncrement: number;
-          symbolCapQty?: number;
-        } = {
-          equity,
-          cash: cashLeft,
-          price,
-          targetNotional: room,
-          bidDepthNotional: candidate.bidDepthNotional,
-          minQty: mins.minQty,
-          qtyIncrement: mins.qtyIncrement,
-        };
-        const rememberedCap = state.sizeCaps[symbol];
-        if (rememberedCap !== undefined) sizeArgs.symbolCapQty = rememberedCap;
-        const qty = sizeBuyQty(sizeArgs);
-        if (qty < mins.minQty) continue;
-
-        log(
-          `${allowTaker ? "taker" : "maker"} buy ${symbol} qty=${qty} px=${price} score=${candidate.score.toFixed(5)}`,
-        );
-        const placed = await placeBuyWithRetry({
-          state,
-          symbol,
-          qty,
-          price,
-          tick: mins.tick,
-          qtyIncrement: mins.qtyIncrement,
-          minQty: mins.minQty,
-          dryRun,
-          intent: "entry",
-          nowIso: now.toISOString(),
-          venue,
-        });
-        slots -= 1;
-        cashLeft -= qty * price;
-        room -= qty * price;
-        held.set(symbol, (held.get(symbol) ?? 0) + qty * price);
-        if (placed) {
-          working.push(placed);
-          existingBuys.push(placed);
-        } else if (dryRun) {
-          existingBuys.push({
-            id: `dry-${symbol}-${price}`,
-            client_order_id: "mf1.dryrun.1",
-            symbol,
-            asset_class: "prediction",
-            side: "buy",
-            type: "limit",
-            time_in_force: "gtc",
-            status: "accepted",
-            qty: String(qty),
-            filled_qty: "0",
-            limit_price: String(price),
-            accepted_at: now.toISOString(),
-            updated_at: now.toISOString(),
-          });
-        }
-        if (allowTaker) break;
-      }
+      log(
+        `${take ? "take" : "maker"} buy ${symbol} qty=${qty} px=${price} remaining=${remaining.toFixed(2)}`,
+      );
+      const placed = await placeBuyWithRetry({
+        state,
+        symbol,
+        qty,
+        price,
+        tick: mins.tick,
+        qtyIncrement: mins.qtyIncrement,
+        minQty: mins.minQty,
+        dryRun,
+        intent: "entry",
+        nowIso: now.toISOString(),
+        venue,
+      });
+      state.lastBuyAt[symbol] = now.toISOString();
+      slots -= 1;
+      cashLeft -= qty * price;
+      if (placed) working.push(placed);
     }
   } else {
     log("UTC-day drawdown guard active: new entries halted");
@@ -775,7 +731,7 @@ async function maintainProtectiveStops(args: {
     if (held.has(symbol) && !args.exiting.has(symbol)) continue;
     const live = args.working.find((o) => o.id === track.orderId);
     if (live) {
-      await cancelOrderAndForget(args.state, live, args.dryRun, args.cancelledIds, args.venue);
+      await cancelOrderAndForget(args.state, live, args.dryRun, args.cancelledIds, args.venue, "stop_orphan");
     }
     delete args.state.protectiveStops[symbol];
   }
@@ -796,7 +752,7 @@ async function maintainProtectiveStops(args: {
     );
     if (value + 1e-9 < PROTECTIVE_STOP_MIN_VALUE) {
       if (existingLive) {
-        await cancelOrderAndForget(args.state, existingLive, args.dryRun, args.cancelledIds, args.venue);
+        await cancelOrderAndForget(args.state, existingLive, args.dryRun, args.cancelledIds, args.venue, "stop_below_min_value");
       }
       delete args.state.protectiveStops[position.symbol];
       continue;
@@ -816,7 +772,16 @@ async function maintainProtectiveStops(args: {
         existingLive.stop_price,
         args.state.protectiveStops[position.symbol]?.stopPrice ?? 0,
       );
+      const lastReplace = Date.parse(
+        args.state.lastStopReplaceAt[position.symbol] ??
+          args.state.protectiveStops[position.symbol]?.lastReplacedAt ??
+          "",
+      );
+      const replaceCooling =
+        Number.isFinite(lastReplace) &&
+        Date.parse(args.nowIso) - lastReplace < STOP_REPLACE_COOLDOWN_MS;
       if (
+        replaceCooling ||
         !shouldReplaceProtectiveStop({
           existingQty,
           existingStop,
@@ -824,14 +789,29 @@ async function maintainProtectiveStops(args: {
           nextStop: stopPrice,
         })
       ) {
-        args.state.protectiveStops[position.symbol] = {
+        const kept: {
+          orderId: string;
+          qty: number;
+          stopPrice: number;
+          lastReplacedAt?: string;
+        } = {
           orderId: existingLive.id,
           qty: existingQty,
           stopPrice: existingStop,
         };
+        const prevReplace = args.state.protectiveStops[position.symbol]?.lastReplacedAt;
+        if (prevReplace) kept.lastReplacedAt = prevReplace;
+        args.state.protectiveStops[position.symbol] = kept;
         continue;
       }
-      await cancelOrderAndForget(args.state, existingLive, args.dryRun, args.cancelledIds, args.venue);
+      await cancelOrderAndForget(
+        args.state,
+        existingLive,
+        args.dryRun,
+        args.cancelledIds,
+        args.venue,
+        "stop_replace",
+      );
       delete args.state.protectiveStops[position.symbol];
     }
 
@@ -856,10 +836,12 @@ async function maintainProtectiveStops(args: {
           requoteCycles: 0,
           intent: "stop",
         });
+        args.state.lastStopReplaceAt[position.symbol] = args.nowIso;
         args.state.protectiveStops[position.symbol] = {
           orderId: placed.id,
           qty: sellQty,
           stopPrice,
+          lastReplacedAt: args.nowIso,
         };
       }
     } catch (error) {

@@ -133,6 +133,13 @@ class FakeVenue implements Venue {
 
   async placeOrder(order: OrderRequest): Promise<VenueOrder> {
     this.places += 1;
+    const qty = Number(order.qty ?? 0);
+    const limit = Number(order.limit_price ?? 0);
+    const token = `${order.symbol.toLowerCase()}-yes`;
+    const bookNow = this.books.get(token);
+    const marketable =
+      order.side === "buy" && bookNow?.bestAsk !== null && limit + 1e-12 >= (bookNow?.bestAsk ?? 1);
+    const filled = marketable ? Math.max(0, Math.floor((qty / 2) * 100) / 100) : 0;
     const placed: VenueOrder = {
       id: `ord_${this.seq++}`,
       client_order_id: order.client_order_id,
@@ -141,15 +148,31 @@ class FakeVenue implements Venue {
       side: order.side,
       type: order.type,
       time_in_force: "gtc",
-      status: "accepted",
+      status: filled > 0 && filled < qty ? "partially_filled" : "accepted",
       qty: order.qty ?? "0",
-      filled_qty: "0",
+      filled_qty: String(filled),
       accepted_at: "2026-12-27T00:00:00Z",
       updated_at: "2026-12-27T00:00:00Z",
     };
     if (order.limit_price) placed.limit_price = order.limit_price;
     if (order.stop_price) placed.stop_price = order.stop_price;
     this.orders.push(placed);
+    if (filled > 0) {
+      const existing = this.positions.find((p) => p.symbol === order.symbol);
+      const prevQty = existing ? Number(existing.qty) : 0;
+      const nextQty = prevQty + filled;
+      if (existing) {
+        existing.qty = String(nextQty);
+      } else {
+        this.positions.push({
+          symbol: order.symbol,
+          asset_class: "prediction",
+          qty: String(filled),
+          avg_cost: String(limit),
+        });
+      }
+      this.cash -= filled * limit;
+    }
     return placed;
   }
 
@@ -176,7 +199,14 @@ class FakeVenue implements Venue {
   restingBuyNotional(): number {
     return this.orders
       .filter((o) => o.side === "buy" && (o.status === "accepted" || o.status === "partially_filled"))
-      .reduce((sum, o) => sum + Number(o.qty) * Number(o.limit_price ?? 0), 0);
+      .reduce((sum, o) => {
+        const remaining = Math.max(0, Number(o.qty) - Number(o.filled_qty));
+        return sum + remaining * Number(o.limit_price ?? 0);
+      }, 0);
+  }
+
+  heldNotional(): number {
+    return this.positions.reduce((sum, p) => sum + Number(p.qty) * 0.94, 0);
   }
 }
 
@@ -195,15 +225,15 @@ describe("multi-tick resting stability", () => {
     assert.ok(firstPlaces > 0);
     assert.ok(firstExposure > 0);
 
-    for (let i = 1; i <= 10; i += 1) {
+    for (let i = 1; i <= 20; i += 1) {
       await runTick(state, false, venue, new Date(start.getTime() + i * 45_000));
     }
 
     assert.equal(venue.cancels, firstCancels);
     assert.equal(venue.places, firstPlaces);
-    const laterExposure = venue.restingBuyNotional();
-    assert.ok(Math.abs(laterExposure - firstExposure) < 1e-6);
+    const laterExposure = venue.restingBuyNotional() + venue.heldNotional();
     assert.ok(laterExposure <= 80_000 + 1e-6);
+    assert.ok(venue.restingBuyNotional() > 0);
     const bySymbol = new Map<string, number>();
     for (const order of await venue.listOpenOrders()) {
       if (order.side !== "buy") continue;

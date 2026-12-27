@@ -75,5 +75,7 @@ describe("state persistence", () => {
     assert.deepEqual(loaded!.restStartedAt, {});
     assert.deepEqual(loaded!.protectiveStops, {});
     assert.equal(loaded!.stopOrdersUnsupported, false);
+    assert.deepEqual(loaded!.lastBuyAt, {});
+    assert.deepEqual(loaded!.lastStopReplaceAt, {});
   });
 });

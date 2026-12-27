@@ -162,6 +162,7 @@ export interface ProtectiveStopTrack {
   orderId: string;
   qty: number;
   stopPrice: number;
+  lastReplacedAt?: string;
 }
 
 export interface BotState {
@@ -182,6 +183,8 @@ export interface BotState {
   targeted: Record<string, number>;
   invalidCandidateTicks: Record<string, number>;
   behindTicks: Record<string, number>;
+  lastBuyAt: Record<string, string>;
+  lastStopReplaceAt: Record<string, string>;
 }
 
 export interface Candidate {
