@@ -70,6 +70,8 @@ export const DAY_GUARD_STOP = 0.03;
 export const TAKE_PROFIT_BID = 0.995;
 export const TAKE_PROFIT_HIT_BID = 0.996;
 export const TAKE_PROFIT_MIN_HOURS = 48;
+export const TAKE_PROFIT_REPLACE_TICKS = 2;
+export const TAKE_PROFIT_REPLACE_MS = 5 * 60 * 1000;
 
 export const PAIR_LOCK_MAX_COST = 0.996;
 export const PROTECTIVE_STOP_MIN_VALUE = 500;

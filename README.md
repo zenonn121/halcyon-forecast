@@ -32,7 +32,7 @@ Scoring is annualized MPPM with γ = 10, so the left tail dominates. The book is
 3. **Maker-only entries.** If remaining target is at least $500 and the symbol has no resting buy, rest one GTC bid at `makerEntryPrice(bestBid, bestAsk, tick)`, always strictly below `bestAsk`. Size is `min(remaining, 5% equity, 25% of 2-cent bid depth, cash left)`. Unfilled remainders stay resting. At most one new buy per symbol every 3 minutes. Maker fills pay $0.
 4. **In-window price band.** `0.82 ≤ p_maker ≤ 0.9985`. Rank by expected carry per day with a risk penalty so 0.99+ contracts do not crowd out better yield.
 5. **Pair-lock.** If `yesAsk + noAsk + taker fees < 0.996` with matching depth, buy equal YES and NO size and lock the spread. If today's `fees_total` increase exceeds $100, pair-lock entries are skipped for the rest of the UTC day.
-6. **Take-profit recycle.** If `bestBid ≥ 0.995` with more than 48 hours left, rest a maker sell at `bestAsk - tick` when that is above `bestBid`, otherwise at `bestAsk`. Only stop-loss, resolution, and `close_only` exits may cross the spread.
+6. **Take-profit recycle.** If `bestBid ≥ 0.995` with more than 48 hours left, rest a maker sell at `bestAsk - tick` when that is above `bestBid`, otherwise at `bestAsk`. Leave that sell resting unless remaining qty no longer matches the position, or the price is more than 2 ticks away and it has rested at least 5 minutes. If the take-profit signal clears, cancel the sell so the protective stop can be restored. Only stop-loss, resolution, and `close_only` exits may cross the spread.
 7. **No cancel/repost taker loop.** Entry orders are left resting unless the invalid-candidate, behind-bid, cap-breach, or halt/exit rules apply.
 
 ## Risk controls

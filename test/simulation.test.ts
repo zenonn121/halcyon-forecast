@@ -334,3 +334,45 @@ describe("daily fee guard", () => {
     }
   });
 });
+
+describe("take-profit resting", () => {
+  it("places a take-profit sell once and leaves it resting across later ticks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "halcyon-tp-"));
+    process.env.STATE_PATH = join(dir, "state.json");
+    const venue = new FakeVenue();
+    const symbol = "FAV_A_YES.POLYMARKET";
+    venue.instruments = venue.instruments.filter((item) => item.symbol === symbol);
+    venue.markets = venue.markets.filter((item) => item.symbol === symbol);
+    const token = `${symbol.toLowerCase()}-yes`;
+    venue.books.set(token, book(token, 0.995, 0.997));
+    venue.positions = [
+      {
+        symbol,
+        asset_class: "prediction",
+        qty: "5000",
+        avg_cost: "0.95",
+      },
+    ];
+    const state = emptyState("abcd1234", "2026-12-27", 100_000);
+    const start = new Date("2026-12-27T08:00:00Z");
+
+    await runTick(state, false, venue, start);
+    const sells = (await venue.listOpenOrders()).filter((o) => o.side === "sell" && o.type === "limit");
+    assert.equal(sells.length, 1);
+    assert.equal(Number(sells[0]?.limit_price), 0.996);
+    const firstPlaces = venue.places;
+    const firstCancels = venue.cancels;
+    const sellId = sells[0]?.id;
+    state.resting = {};
+
+    for (let i = 1; i <= 5; i += 1) {
+      await runTick(state, false, venue, new Date(start.getTime() + i * 45_000));
+    }
+
+    const laterSells = (await venue.listOpenOrders()).filter((o) => o.side === "sell" && o.type === "limit");
+    assert.equal(laterSells.length, 1);
+    assert.equal(laterSells[0]?.id, sellId);
+    assert.equal(venue.places, firstPlaces);
+    assert.equal(venue.cancels, firstCancels);
+  });
+});

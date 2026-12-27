@@ -13,6 +13,8 @@ import {
   REQUOTE_TICKS_BEHIND,
   STICKY_REPLACE_RATIO,
   STOP_REPLACE_COOLDOWN_MS,
+  TAKE_PROFIT_REPLACE_MS,
+  TAKE_PROFIT_REPLACE_TICKS,
   isBindClientOrderId,
   parseArgs,
   predictedApiKey,
@@ -242,6 +244,23 @@ function liveOrders(orders: VenueOrder[], cancelledIds: Set<string>): VenueOrder
   return orders.filter((order) => !cancelledIds.has(order.id));
 }
 
+function remainingOrderQty(order: VenueOrder): number {
+  return Math.max(0, num(order.qty) - num(order.filled_qty));
+}
+
+function isRestingTakeProfitSell(order: VenueOrder, state: BotState): boolean {
+  if (order.side !== "sell" || order.type !== "limit") return false;
+  if (isProtectiveStopOrder(order)) return false;
+  const meta = state.resting[order.id];
+  if (meta) return meta.intent === "take_profit";
+  return true;
+}
+
+function takeProfitRestedMs(order: VenueOrder, state: BotState, nowMs: number): number {
+  const placed = Date.parse(state.resting[order.id]?.placedAt ?? order.accepted_at ?? "");
+  return Number.isFinite(placed) ? Math.max(0, nowMs - placed) : 0;
+}
+
 async function placeBuyWithRetry(args: {
   state: BotState;
   symbol: string;
@@ -404,9 +423,6 @@ export async function runTick(
       await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}:stop`);
       delete state.protectiveStops[position.symbol];
     }
-    for (const order of symbolOrders.filter((o) => !isProtectiveStopOrder(o))) {
-      await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
-    }
 
     const mins = instrumentMins(instrument);
     const sellQty = roundDownToIncrement(qty, mins.qtyIncrement) || qty;
@@ -416,6 +432,59 @@ export async function runTick(
     } else {
       price = exitLimitPrice(signal.bestBid, mins.tick);
     }
+
+    if (signal.reason === "take_profit") {
+      for (const order of symbolOrders.filter(
+        (o) => !isProtectiveStopOrder(o) && !isRestingTakeProfitSell(o, state),
+      )) {
+        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
+      }
+      const restingTakeProfits = symbolOrders.filter(
+        (o) => isRestingTakeProfitSell(o, state) && !cancelledIds.has(o.id),
+      );
+      const matching = restingTakeProfits.find(
+        (o) => Math.abs(remainingOrderQty(o) - sellQty) <= mins.qtyIncrement + 1e-9,
+      );
+      if (matching && price !== null) {
+        const restingPx = num(matching.limit_price);
+        const ticksAway = mins.tick > 0 ? Math.abs(restingPx - price) / mins.tick : 0;
+        const restedMs = takeProfitRestedMs(matching, state, nowMs);
+        const replaceForPrice =
+          ticksAway > TAKE_PROFIT_REPLACE_TICKS + 1e-12 && restedMs >= TAKE_PROFIT_REPLACE_MS;
+        if (!replaceForPrice) {
+          for (const extra of restingTakeProfits.filter((o) => o.id !== matching.id)) {
+            await cancelOrderAndForget(state, extra, dryRun, cancelledIds, venue, "take_profit_duplicate");
+          }
+          if (!state.resting[matching.id]) {
+            rememberResting(state, {
+              orderId: matching.id,
+              clientOrderId: matching.client_order_id,
+              symbol: position.symbol,
+              limitPrice: restingPx,
+              placedAt: matching.accepted_at || now.toISOString(),
+              requoteCycles: 0,
+              intent: "take_profit",
+            });
+          }
+          continue;
+        }
+      }
+      for (const order of restingTakeProfits) {
+        await cancelOrderAndForget(
+          state,
+          order,
+          dryRun,
+          cancelledIds,
+          venue,
+          matching ? "take_profit_replace" : "take_profit_qty",
+        );
+      }
+    } else {
+      for (const order of symbolOrders.filter((o) => !isProtectiveStopOrder(o))) {
+        await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, `exit:${signal.reason}`);
+      }
+    }
+
     if (price === null || sellQty <= 0) {
       log(`exit ${position.symbol} skipped: no usable bid`);
       continue;
@@ -443,6 +512,13 @@ export async function runTick(
         intent: signal.reason === "take_profit" ? "take_profit" : "exit",
       });
     }
+  }
+
+  for (const order of openOrders) {
+    if (cancelledIds.has(order.id)) continue;
+    if (!isRestingTakeProfitSell(order, state)) continue;
+    if (exiting.has(order.symbol)) continue;
+    await cancelOrderAndForget(state, order, dryRun, cancelledIds, venue, "take_profit_cleared");
   }
 
   let working = dryRun ? liveOrders(openOrders, cancelledIds) : await venue.listOpenOrders();
