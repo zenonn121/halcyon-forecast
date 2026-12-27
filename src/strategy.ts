@@ -509,17 +509,14 @@ export function evaluateExit(args: {
     args.instrument?.resolution_status ?? args.position.resolution_status ?? "open";
   const bestBid = args.book?.bestBid ?? Number(args.position.mark_price ?? 0);
   if (!(bestBid > 0)) {
-    if (resolution !== "open" || args.instrument?.close_only) {
-      return { symbol, reason: resolution !== "open" ? "resolution" : "close_only", qty, bestBid: 0 };
+    if (resolution !== "open") {
+      return { symbol, reason: "resolution", qty, bestBid: 0 };
     }
     return null;
   }
 
   if (resolution !== "open") {
     return { symbol, reason: "resolution", qty, bestBid };
-  }
-  if (args.instrument?.close_only === true) {
-    return { symbol, reason: "close_only", qty, bestBid };
   }
 
   const entry = args.track?.avgEntryPrice ?? Number(args.position.avg_cost);
