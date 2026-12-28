@@ -188,6 +188,8 @@ export interface BotState {
   lastStopReplaceAt: Record<string, string>;
   dayFeesBaseline: number | null;
   feeGuardLogged: boolean;
+  stopFailCount: Record<string, number>;
+  stopFailAt: Record<string, string>;
 }
 
 export interface Candidate {
